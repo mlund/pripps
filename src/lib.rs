@@ -29,6 +29,7 @@ mod formfactor;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod input;
+mod lattice_sum;
 mod multipole;
 mod q_grid;
 mod q_sampler;

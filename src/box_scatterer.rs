@@ -164,6 +164,7 @@ fn box_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::TAU;
 
     const UNIT: &str = "X: { formfactor: !Constant 1.0 }\n";
 
@@ -318,6 +319,54 @@ mod tests {
         );
         for (x, y) in a.total.iter().zip(&b.total) {
             approx::assert_relative_eq!(x, y, max_relative = 1e-9);
+        }
+    }
+
+    /// An all-bead box with many q-vectors per axis: tens of thousands of
+    /// beads still match an explicit sin/cos sum, bin by bin.
+    #[test]
+    fn large_bead_box_matches_brute_force() {
+        let (l, n_molecules, beads) = (200.0, 500, 50);
+        let grid = QGrid::lattice([l; 3], 0.5, 2).unwrap();
+        let scatterer =
+            BoxScatterer::new_cpu(UNIT, &vec!["X"; beads], n_molecules, grid.clone()).unwrap();
+        let positions: Vec<[f64; 3]> = (0..n_molecules * beads)
+            .map(|i| {
+                let t = i as f64;
+                [
+                    (7.31 * t) % l,
+                    (3.17 * t + 0.5 * t.sqrt()) % l,
+                    (11.73 * t) % l,
+                ]
+            })
+            .collect();
+        let result = evaluate(&scatterer, &positions, l);
+
+        let rows = grid
+            .indices()
+            .iter()
+            .map(|n| {
+                let q = Vector3::new(n[0].into(), n[1].into(), n[2].into()) * TAU / l;
+                let amplitude = |p: &[[f64; 3]]| {
+                    p.iter().fold((0.0, 0.0), |(re, im), r| {
+                        let qr = q.dot(&Vector3::from(*r));
+                        (re + qr.cos(), im + qr.sin())
+                    })
+                };
+                let (mut re, mut im, mut self_term) = (0.0, 0.0, 0.0);
+                for molecule in positions.chunks(beads) {
+                    let (a, b) = amplitude(molecule);
+                    (re, im, self_term) = (re + a, im + b, self_term + a * a + b * b);
+                }
+                (q.norm(), [re * re + im * im, self_term])
+            })
+            .collect();
+        let expected = grid.group(rows);
+        for ((total, self_term), (_, [e_total, e_self])) in
+            result.total.iter().zip(&result.self_term).zip(&expected)
+        {
+            approx::assert_relative_eq!(*total, *e_total, max_relative = 1e-8);
+            approx::assert_relative_eq!(*self_term, *e_self, max_relative = 1e-8);
         }
     }
 
