@@ -19,7 +19,7 @@ use itertools::Itertools;
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::f64::consts::TAU;
-use std::ops::AddAssign;
+use std::ops::{AddAssign, Range};
 
 /// Sums over a fixed set of lattice q-vectors q = 2π(n_x/L_x, n_y/L_y, n_z/L_z).
 ///
@@ -90,7 +90,7 @@ impl LatticeSum {
 
     /// (|q|, [|Σ_m F_m|², Σ_m |F_m|²]) per q-vector, in the order given to `new`, for
     /// `n_molecules` equal, contiguous molecules. Results don't depend on
-    /// thread scheduling.
+    /// thread scheduling; per-thread buffers stay within a fixed budget.
     pub(crate) fn intensities(
         &self,
         pos: &[Vector3],
@@ -98,6 +98,57 @@ impl LatticeSum {
         formfactors: &FormFactorMap,
         n_molecules: usize,
         box_sides: &Vector3,
+    ) -> Result<Vec<(f64, [f64; 2])>> {
+        self.sum(pos, kinds, formfactors, n_molecules, box_sides, None)
+    }
+
+    /// As [`Self::intensities`], with at most `max_tile_q` q-vectors per tile.
+    #[cfg(test)]
+    fn intensities_tiled(
+        &self,
+        pos: &[Vector3],
+        kinds: &[usize],
+        formfactors: &FormFactorMap,
+        n_molecules: usize,
+        box_sides: &Vector3,
+        max_tile_q: usize,
+    ) -> Result<Vec<(f64, [f64; 2])>> {
+        self.sum(
+            pos,
+            kinds,
+            formfactors,
+            n_molecules,
+            box_sides,
+            Some(max_tile_q),
+        )
+    }
+
+    /// Row ranges of at most `max_q` vectors, but never splitting a row.
+    fn tiles(&self, max_q: usize) -> Vec<Tile> {
+        let mut tiles: Vec<Tile> = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            match tiles.last_mut() {
+                Some(tile) if row.end - tile.q.start <= max_q.max(1) => {
+                    tile.rows.end = i + 1;
+                    tile.q.end = row.end;
+                }
+                _ => tiles.push(Tile {
+                    rows: i..i + 1,
+                    q: row.start..row.end,
+                }),
+            }
+        }
+        tiles
+    }
+
+    fn sum(
+        &self,
+        pos: &[Vector3],
+        kinds: &[usize],
+        formfactors: &FormFactorMap,
+        n_molecules: usize,
+        box_sides: &Vector3,
+        max_tile_q: Option<usize>,
     ) -> Result<Vec<(f64, [f64; 2])>> {
         assert_eq!(pos.len(), kinds.len(), "one kind per position");
         let q: Vec<f64> = self
@@ -118,36 +169,46 @@ impl LatticeSum {
 
         let size = (pos.len() / n_molecules.max(1)).max(1);
         let molecules: Vec<Molecule> = pos.chunks(size).zip(kinds.chunks(size)).collect();
-        // A few groups per thread balance load without many N_q buffers.
+        // A few groups per thread balance load; each holds N_q buffers.
         let n_groups = 4 * rayon::current_num_threads();
-        let sum_groups = |items: &[Molecule], per_group: usize, close: bool| -> Vec<Sums> {
-            items
-                .par_chunks(per_group)
-                .map(|group| {
-                    let mut sums = Sums::new(self);
-                    for &(pos, kinds) in group {
-                        sums.add_atoms(self, pos, kinds, &kind_ff, box_sides, close);
-                    }
-                    sums
-                })
-                .collect()
-        };
+        let sum_groups =
+            |items: &[Molecule], per_group: usize, close: bool, tile: &Tile| -> Vec<Sums> {
+                items
+                    .par_chunks(per_group)
+                    .map(|group| {
+                        let mut sums = Sums::new(tile.q.len(), self.n_max);
+                        for &(pos, kinds) in group {
+                            sums.add_atoms(self, tile, pos, kinds, &kind_ff, box_sides, close);
+                        }
+                        sums
+                    })
+                    .collect()
+            };
 
         // Groups are added in a fixed order, so results are reproducible.
-        let mut acc = Sums::new(self);
-        if molecules.len() >= rayon::current_num_threads() {
-            let groups = sum_groups(&molecules, molecules.len().div_ceil(n_groups), true);
-            add_in_order(&mut acc.total, &column(&groups, |g| &g.total));
-            add_in_order(&mut acc.self_term, &column(&groups, |g| &g.self_term));
-        } else {
-            // Too few molecules to go round: split each one's atoms instead.
-            for &(pos, kinds) in &molecules {
-                let per_part = pos.len().div_ceil(n_groups);
-                let parts: Vec<Molecule> =
-                    pos.chunks(per_part).zip(kinds.chunks(per_part)).collect();
-                let groups = sum_groups(&parts, 1, false);
-                add_in_order(&mut acc.molecule, &column(&groups, |g| &g.molecule));
-                acc.close();
+        let mut acc = Sums::new(q.len(), self.n_max);
+        for tile in
+            self.tiles(max_tile_q.unwrap_or_else(|| GROUP_BUDGET / (n_groups * Sums::BYTES_PER_Q)))
+        {
+            let r = tile.q.clone();
+            if molecules.len() >= rayon::current_num_threads() {
+                let per_group = molecules.len().div_ceil(n_groups);
+                let groups = sum_groups(&molecules, per_group, true, &tile);
+                add_in_order(&mut acc.total[r.clone()], &column(&groups, |g| &g.total));
+                add_in_order(&mut acc.self_term[r], &column(&groups, |g| &g.self_term));
+            } else {
+                // Too few molecules to go round: split each one's atoms instead.
+                for &(pos, kinds) in &molecules {
+                    let per_part = pos.len().div_ceil(n_groups);
+                    let parts: Vec<Molecule> =
+                        pos.chunks(per_part).zip(kinds.chunks(per_part)).collect();
+                    let groups = sum_groups(&parts, 1, false, &tile);
+                    add_in_order(
+                        &mut acc.molecule[r.clone()],
+                        &column(&groups, |g| &g.molecule),
+                    );
+                    acc.close(r.clone());
+                }
             }
         }
 
@@ -165,7 +226,17 @@ impl LatticeSum {
     }
 }
 
-/// One group's running Σ_m F_m and Σ_m |F_m|², in row order.
+/// Consecutive rows and the q-vectors (row order) they span.
+struct Tile {
+    rows: Range<usize>,
+    q: Range<usize>,
+}
+
+/// Bytes of group buffers live at once, bounding memory on big grids
+/// and many threads.
+const GROUP_BUDGET: usize = 256 << 20;
+
+/// One group's running Σ_m F_m and Σ_m |F_m|² over a tile's q-vectors.
 struct Sums {
     total: Vec<Complex<f64>>,
     self_term: Vec<f64>,
@@ -175,21 +246,24 @@ struct Sums {
 }
 
 impl Sums {
-    fn new(lattice: &LatticeSum) -> Self {
-        let n_q = lattice.order.len();
+    const BYTES_PER_Q: usize = 2 * size_of::<Complex<f64>>() + size_of::<f64>();
+
+    fn new(n_q: usize, n_max: [usize; 3]) -> Self {
         Self {
             total: vec![Complex::new(0.0, 0.0); n_q],
             self_term: vec![0.0; n_q],
             molecule: vec![Complex::new(0.0, 0.0); n_q],
-            tables: Tables::new(lattice.n_max),
+            tables: Tables::new(n_max),
         }
     }
 
-    /// Adds the atoms' terms to the open F_m; with `close`, the last atom
-    /// also ends the molecule.
+    /// Adds the atoms' terms over `tile` to the open F_m; with `close`, the
+    /// last atom also ends the molecule.
+    #[allow(clippy::too_many_arguments)]
     fn add_atoms(
         &mut self,
         lattice: &LatticeSum,
+        tile: &Tile,
         pos: &[Vector3],
         kinds: &[usize],
         kind_ff: &[Vec<f64>],
@@ -200,25 +274,26 @@ impl Sums {
         for (j, (r, &kind)) in pos.iter().zip(kinds).enumerate() {
             self.tables.fill(r, box_sides);
             let (tables, ff) = (&self.tables, &kind_ff[kind]);
-            for row in &lattice.rows {
+            for row in &lattice.rows[tile.rows.clone()] {
                 let xy = tables.x[row.x] * tables.y[row.y];
                 let range = row.start..row.end;
+                let local = row.start - tile.q.start..row.end - tile.q.start;
                 let terms = lattice.z[range.clone()]
                     .iter()
-                    .zip(&ff[range.clone()])
+                    .zip(&ff[range])
                     .map(|(&z, &f)| xy * tables.z[z] * f);
                 if j != last {
-                    self.molecule[range]
+                    self.molecule[local]
                         .iter_mut()
                         .zip(terms)
                         .for_each(|(m, t)| *m += t);
                 } else {
                     // Fused `close`: saves a pass over all q-vectors per
                     // molecule, i.e. per atom for point scatterers.
-                    for (((m, a), s), t) in self.molecule[range.clone()]
+                    for (((m, a), s), t) in self.molecule[local.clone()]
                         .iter_mut()
-                        .zip(&mut self.total[range.clone()])
-                        .zip(&mut self.self_term[range])
+                        .zip(&mut self.total[local.clone()])
+                        .zip(&mut self.self_term[local])
                         .zip(terms)
                     {
                         let f_m = *m + t;
@@ -231,13 +306,12 @@ impl Sums {
         }
     }
 
-    /// Ends the open molecule: F_m into both sums, then reset.
-    fn close(&mut self) {
-        for ((m, a), s) in self
-            .molecule
+    /// Ends the open molecule over `q`: F_m into both sums, then reset.
+    fn close(&mut self, q: Range<usize>) {
+        for ((m, a), s) in self.molecule[q.clone()]
             .iter_mut()
-            .zip(&mut self.total)
-            .zip(&mut self.self_term)
+            .zip(&mut self.total[q.clone()])
+            .zip(&mut self.self_term[q])
         {
             *a += *m;
             *s += m.norm_sqr();
@@ -439,6 +513,37 @@ C: { formfactor: !Constant 1.3 }
             for n_molecules in [1, 3, 5, 15] {
                 let rows = pool
                     .install(|| sum.intensities(&pos, &kinds, &formfactors, n_molecules, &L))
+                    .unwrap();
+                let expected = brute_force(&indices, &pos, &kinds, &formfactors, n_molecules, &L);
+                assert_rows_eq(&rows, &expected);
+            }
+        }
+    }
+
+    /// Tiles in q bound the group buffers; any tile size must give the same
+    /// result, including tiles smaller than a row.
+    #[test]
+    fn tiling_in_q_matches_brute_force() {
+        let formfactors = formfactors_from_yaml_str(YAML).unwrap();
+        let (indices, pos, kinds) = system(15);
+        let sum = LatticeSum::new(&indices);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        for max_tile_q in [1, 2, 3, 100] {
+            for n_molecules in [1, 3, 15] {
+                let rows = pool
+                    .install(|| {
+                        sum.intensities_tiled(
+                            &pos,
+                            &kinds,
+                            &formfactors,
+                            n_molecules,
+                            &L,
+                            max_tile_q,
+                        )
+                    })
                     .unwrap();
                 let expected = brute_force(&indices, &pos, &kinds, &formfactors, n_molecules, &L);
                 assert_rows_eq(&rows, &expected);
