@@ -53,6 +53,10 @@ required-features = ["cli"]
 name = "intensity"
 harness = false
 
+[[bench]]
+name = "box_scatterer"
+harness = false
+
 [workspace]
 members = ["pripps-py"]
 

@@ -14,6 +14,7 @@
 
 //! Explicit calculation using discrete q vectors
 
+use crate::lattice_sum::LatticeSum;
 use crate::solvent::SolventConfig;
 use crate::{
     Contributions, Error, Intensity, IntensityCalculator, QGrid, Result, Structure, Vector3,
@@ -70,8 +71,8 @@ pub(crate) struct DirectTransform {
     grid: QGrid,
     /// The grid's q-vectors times the box; divided by the box sides per frame.
     directions: Vec<Vector3>,
-    /// The same vectors as integer lattice indices, for phase tables.
-    indices: Vec<[i32; 3]>,
+    /// Vacuum sums over the same vectors.
+    lattice: LatticeSum,
     /// Form factors for each atom kind
     formfactors: FormFactorMap,
     /// Optional solvent correction
@@ -80,58 +81,6 @@ pub(crate) struct DirectTransform {
     /// molecules so the per-molecule self term `Σ_m|F_m|²` is accumulated
     /// alongside `I_box = |Σ_m F_m|²` (see [`Intensity::self_term`]).
     num_molecules: Option<usize>,
-}
-
-/// e^{i2πn·x_a/L_a} for n = 0..=n_max, per atom and axis; negative n by
-/// conjugation. A q-vector's phase is then three table lookups and two
-/// complex products instead of a sin and cos, which pays when the atoms are
-/// few (mass centres) and the q-vectors many (lattice grids).
-struct PhaseTable {
-    stride: usize,
-    /// Atom-major, `stride` powers per atom.
-    powers: [Vec<Complex<f64>>; 3],
-}
-
-/// Table entries (16 bytes each) beyond which sin/cos is used instead.
-const MAX_PHASE_ENTRIES: usize = 1 << 20;
-
-impl PhaseTable {
-    fn new_if_small(pos: &[Vector3], box_sides: &Vector3, indices: &[[i32; 3]]) -> Option<Self> {
-        let n_max = indices.iter().flatten().map(|n| n.unsigned_abs()).max()? as usize;
-        let stride = n_max + 1;
-        if pos.len() * stride * 3 > MAX_PHASE_ENTRIES {
-            return None;
-        }
-        let powers = [0, 1, 2].map(|axis| {
-            pos.iter()
-                .flat_map(|r| {
-                    let step = Complex::from_polar(1.0, 2.0 * PI * r[axis] / box_sides[axis]);
-                    std::iter::successors(Some(Complex::new(1.0, 0.0)), move |p| Some(p * step))
-                        .take(stride)
-                })
-                .collect()
-        });
-        Some(Self { stride, powers })
-    }
-
-    fn phase(&self, atom: usize, axis: usize, n: i32) -> Complex<f64> {
-        let p = self.powers[axis][atom * self.stride + n.unsigned_abs() as usize];
-        if n < 0 { p.conj() } else { p }
-    }
-
-    /// Σ f_j e^{iq·r_j} over the atoms from `first` on.
-    fn amplitude(&self, first: usize, form_factors: &[f64], n: [i32; 3]) -> Complex<f64> {
-        form_factors
-            .iter()
-            .enumerate()
-            .map(|(j, &f)| {
-                let atom = first + j;
-                f * self.phase(atom, 0, n[0])
-                    * self.phase(atom, 1, n[1])
-                    * self.phase(atom, 2, n[2])
-            })
-            .sum()
-    }
 }
 
 /// Complex amplitude A(q) = Σ f_i · exp(i·q·r_i) for a set of
@@ -180,7 +129,7 @@ impl DirectTransform {
             grid,
             formfactors,
             directions,
-            indices,
+            lattice: LatticeSum::new(&indices),
             solvent: None,
             num_molecules: None,
         }
@@ -199,8 +148,13 @@ impl DirectTransform {
         // sum collapses to the plain box amplitude and the extra self term is
         // dropped below. Commensurate q-vectors make `|Σ_m F_m|²` and `Σ_m|F_m|²`
         // PBC-invariant, so the molecule positions never need unwrapping.
-        let phases = PhaseTable::new_if_small(&structure.pos, box_sides, &self.indices);
-        let rows = self.vacuum_rows(structure, box_sides, phases.as_ref())?;
+        let rows = self.lattice.intensities(
+            &structure.pos,
+            &structure.ids,
+            &self.formfactors,
+            self.num_molecules.unwrap_or(1),
+            box_sides,
+        )?;
         let grouped = self.grid.group(rows);
 
         Ok(Intensity {
@@ -213,36 +167,6 @@ impl DirectTransform {
                 .map(|_| grouped.iter().map(|g| g.1[1]).collect()),
             ..Default::default()
         })
-    }
-
-    /// (|q|, [|Σ_m F_m|², Σ_m |F_m|²]) per q-vector.
-    fn vacuum_rows(
-        &self,
-        structure: &Structure,
-        box_sides: &Vector3,
-        phases: Option<&PhaseTable>,
-    ) -> Result<Vec<(f64, [f64; 2])>> {
-        let n = self.num_molecules.unwrap_or(1);
-        let m = (structure.pos.len() / n).max(1);
-        self.directions
-            .par_iter()
-            .zip(&self.indices)
-            .map(|(dir, &index)| {
-                let q = dir.component_div(box_sides);
-                let ff = eval_atom_form_factors(q.norm(), &structure.ids, &self.formfactors)?;
-                let mut a = Complex::new(0.0, 0.0);
-                let mut self_term = 0.0;
-                for (mol, (pos, ff)) in structure.pos.chunks(m).zip(ff.chunks(m)).enumerate() {
-                    let f_m = match phases {
-                        Some(table) => table.amplitude(mol * m, ff, index),
-                        None => complex_amplitude(&q, pos, ff),
-                    };
-                    a += f_m;
-                    self_term += f_m.norm_sqr();
-                }
-                Ok((q.norm(), [a.norm_sqr(), self_term]))
-            })
-            .collect()
     }
 
     fn solvent_intensities(
@@ -479,38 +403,5 @@ mod tests {
         let v = vec![(1.0, 1.0), (3.0, 0.1), (2.0, 3.0), (2.0, 4.0), (1.0, 2.0)];
         let result = average_duplicates(v);
         assert_eq!(result, vec![(1.0, 1.5), (2.0, 3.5), (3.0, 0.1)]);
-    }
-
-    /// The phase table must reproduce sin/cos, including negative indices
-    /// and molecules that start mid-table.
-    #[test]
-    fn phase_table_matches_sin_cos() {
-        let yaml = "X: { formfactor: !Constant 1.0 }\nY: { formfactor: !Constant 0.5 }\n";
-        let formfactors = crate::formfactor::formfactors_from_yaml_str(yaml).unwrap();
-        let l = 37.0;
-        let grid = QGrid::lattice([l; 3], 0.9, 40).unwrap();
-        let transform = DirectTransform::from_grid(formfactors, grid).with_num_molecules(4);
-        let structure = Structure {
-            pos: (0..12)
-                .map(|i| {
-                    let t = i as f64;
-                    Vector3::new((7.3 * t) % l - 5.0, (3.1 * t * t) % l, (11.7 * t + 2.0) % l)
-                })
-                .collect(),
-            ids: (0..12).map(|i| i % 2).collect(),
-            box_sides: Some(Vector3::from([l; 3])),
-        };
-        let box_sides = Vector3::from([l; 3]);
-        let table = PhaseTable::new_if_small(&structure.pos, &box_sides, &transform.indices);
-        assert!(table.is_some());
-        let fast = transform
-            .vacuum_rows(&structure, &box_sides, table.as_ref())
-            .unwrap();
-        let slow = transform.vacuum_rows(&structure, &box_sides, None).unwrap();
-        for ((_, a), (_, b)) in fast.iter().zip(&slow) {
-            for (x, y) in a.iter().zip(b) {
-                approx::assert_relative_eq!(x, y, max_relative = 1e-10, epsilon = 1e-10);
-            }
-        }
     }
 }
