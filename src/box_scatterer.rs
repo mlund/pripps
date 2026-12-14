@@ -546,6 +546,57 @@ mod tests {
         }
     }
 
+    fn self_term(yaml: &str, kind: &str, radiation: Radiation) -> Vec<f64> {
+        let scatterer =
+            BoxScatterer::new_cpu_with(yaml, radiation, &[kind], 1, QGrid::miller(1)).unwrap();
+        evaluate(&scatterer, &[[0.0; 3]], 40.0).self_term
+    }
+
+    // An alias scatters as its target, excluded solvent included (#28), also
+    // when that solvent is itself an alias.
+    #[test]
+    fn alias_takes_its_targets_excluded_solvent() {
+        const SOLVENTS: [&str; 2] = ["!Constant 100.0", "!Alias H2O"];
+        for solvent in SOLVENTS {
+            let yaml = format!(
+                "radiation: neutron\n\
+                 H2O: {{ formfactor: !Constant 1.0, excluded_solvent: !Constant 100.0 }}\n\
+                 CYS: {{ formfactor: !Constant 10.0, excluded_solvent: {solvent} }}\n\
+                 CYX: {{ formfactor: !Alias CYS }}\n"
+            );
+            let radiation = neutron(0.0);
+            assert_eq!(
+                self_term(&yaml, "CYX", radiation),
+                self_term(&yaml, "CYS", radiation),
+                "{solvent}"
+            );
+        }
+    }
+
+    // An alias to an undefined kind is an error, never a silent zero.
+    #[test]
+    fn alias_to_an_undefined_kind_is_an_error() {
+        const YAML: &str = "radiation: neutron\n\
+            CYS: { formfactor: !Constant 10.0, excluded_solvent: !Constant 100.0 }\n\
+            CYX: { formfactor: !Alias NOPE }\n";
+        let made = BoxScatterer::new_cpu_with(YAML, neutron(0.0), &["CYX"], 1, QGrid::miller(1));
+        let error = made.err().unwrap();
+        assert!(error.to_string().contains("NOPE"), "{error}");
+    }
+
+    // An alias with its own excluded solvent keeps it.
+    #[test]
+    fn alias_keeps_its_own_excluded_solvent() {
+        const YAML: &str = "radiation: neutron\n\
+            CYS: { formfactor: !Constant 10.0, excluded_solvent: !Constant 100.0 }\n\
+            CYX: { formfactor: !Alias CYS, excluded_solvent: !Constant 50.0 }\n";
+        let radiation = neutron(0.0);
+        let amplitude = 10.0 - 50.0 * radiation.neutron_sld().unwrap();
+        for p in self_term(YAML, "CYX", radiation) {
+            approx::assert_relative_eq!(p, amplitude * amplitude, max_relative = 1e-12);
+        }
+    }
+
     // Invariants I1, I6: an X-ray box is unchanged by the explicit radiation,
     // and a neutron file is refused for X-rays.
     #[test]
