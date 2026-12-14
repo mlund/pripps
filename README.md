@@ -332,6 +332,9 @@ same curves.
   so both are barely determined.
 - Waters, ions and ligands in the models are dropped, and pyroglutamate is
   modelled as GLN.
+- `--plot fits.pdf` draws the fits and normalized residuals (needs
+  matplotlib: `uv run --with matplotlib --with numpy scripts/sasbdb_sans.py
+  --plot fits.pdf`).
 
 SASBDB data are free of copyright restrictions; please credit the
 depositors and SASBDB ([Kikhney et al. 2020](https://doi.org/10.1002/pro.3731)).

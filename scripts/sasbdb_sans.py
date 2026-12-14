@@ -24,14 +24,18 @@ Usage:
     python scripts/sasbdb_sans.py                  # all six curves
     python scripts/sasbdb_sans.py --only SASDPV4   # subset
     python scripts/sasbdb_sans.py --no-background  # without b
+    python scripts/sasbdb_sans.py --plot fits.pdf  # figure of fits and residuals
 
-Requires `cargo build --release` (or pripps on $PATH); stdlib only.
+Requires `cargo build --release` (or pripps on $PATH); stdlib only, except
+`--plot`, which needs matplotlib and numpy, e.g.
+`uv run --with matplotlib --with numpy scripts/sasbdb_sans.py --plot fits.pdf`.
 """
 
 import argparse
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from sasbdb_bench import (
     CACHE,
@@ -168,6 +172,137 @@ def run_pripps(pripps, folder, d2o, background):
     return chi2, fitted.groups() if fitted else ("?", "?", "?")
 
 
+def plot_fits(results, path):
+    """Fits (log I) over normalized residuals, one panel pair per curve.
+
+    `results` holds (sid, protein, d2o, χ²/N, folder) per curve. Points with
+    I ≤ 0 are marked at the floor of the log axis, and residuals beyond
+    ±`RES_LIM` at the edge, so no point is silently hidden."""
+    import matplotlib as mpl
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    mpl.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": ["Helvetica", "Arial", "DejaVu Sans"],
+            "font.size": 7,
+            "xtick.labelsize": 6,
+            "ytick.labelsize": 6,
+            "axes.linewidth": 0.6,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "pdf.fonttype": 42,
+            "mathtext.default": "it",
+        }
+    )
+    data, fit = "0.45", "#0072B2"  # grey points, Okabe–Ito blue fit
+    res_lim = 8  # shared residual scale, σ units
+    cols = 3
+    rows = -(-len(results) // cols)
+    fig = plt.figure(figsize=(7.08, 2.1 * rows))  # 180 mm double column
+    outer = fig.add_gridspec(rows, cols, hspace=0.3, wspace=0.34)
+    outer.update(left=0.075, right=0.99, top=0.975, bottom=0.19 / rows)
+    for k, (sid, protein, d2o, chi2, folder) in enumerate(results):
+        q, i_exp, i_fit, sigma = np.loadtxt(
+            folder / "fit_sans.csv", delimiter=",", skiprows=1, unpack=True
+        )
+        inner = outer[k // cols, k % cols].subgridspec(
+            2, 1, height_ratios=[3, 1], hspace=0.08
+        )
+        ax = fig.add_subplot(inner[0])
+        res = fig.add_subplot(inner[1], sharex=ax)
+
+        pos = i_exp > 0
+        ax.errorbar(
+            q[pos],
+            i_exp[pos],
+            yerr=sigma[pos],
+            fmt="o",
+            ms=1.8,
+            mew=0,
+            color=data,
+            ecolor="0.75",
+            elinewidth=0.5,
+        )
+        ax.plot(q, i_fit, color=fit, lw=1.0)
+        ax.set_yscale("log")
+        floor = i_exp[pos].min() * 0.5
+        ax.plot(
+            q[~pos],
+            np.full((~pos).sum(), floor),
+            "v",
+            ms=2.2,
+            mew=0,
+            color=data,
+            clip_on=False,
+        )
+        ax.set_ylim(bottom=floor)
+        ax.tick_params(labelbottom=False)
+        solvent = "H$_2$O" if d2o == 0 else f"{d2o:.0%} D$_2$O".replace("%", " %")
+        ax.text(
+            0.97,
+            0.96,
+            f"{protein[0].upper()}{protein[1:]}\n{solvent}",
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+        )
+        ax.text(
+            0.03,
+            0.13,
+            f"$\\chi^2/N$ = {chi2:.3g}",
+            transform=ax.transAxes,
+            va="bottom",
+            color=fit,
+        )
+        ax.text(
+            0.03,
+            0.04,
+            sid,
+            transform=ax.transAxes,
+            va="bottom",
+            color="0.4",
+            fontsize=6,
+        )
+        ax.text(
+            -0.2,
+            1.0,
+            "abcdefghijkl"[k],
+            transform=ax.transAxes,
+            va="top",
+            fontsize=8,
+            fontweight="bold",
+        )
+
+        r = (i_exp - i_fit) / sigma
+        res.axhspan(-2, 2, color="0.92", lw=0)
+        res.axhline(0, color=fit, lw=0.8)
+        inside = np.abs(r) <= res_lim
+        res.plot(q[inside], r[inside], "o", ms=1.5, mew=0, color=data)
+        for sign, marker in ((1, "^"), (-1, "v")):
+            off = sign * r > res_lim
+            res.plot(
+                q[off],
+                np.full(off.sum(), sign * res_lim),
+                marker,
+                ms=2.2,
+                mew=0,
+                color=data,
+                clip_on=False,
+            )
+        res.set_ylim(-res_lim, res_lim)
+        res.set_yticks([-res_lim, 0, res_lim])
+        res.set_xlim(0, 0.62)
+        res.set_xticks([0, 0.2, 0.4, 0.6])
+        if k % cols == 0:
+            ax.set_ylabel("$I$($q$) (relative)", labelpad=2)
+            res.set_ylabel("$\\Delta I/\\sigma$", labelpad=2)
+        if k >= len(results) - cols:
+            res.set_xlabel("$q$ (Å$^{\\mathregular{−1}}$)")
+    fig.savefig(path, dpi=600)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--only", nargs="*", help="subset of SASBDB IDs")
@@ -175,6 +310,7 @@ def main():
     ap.add_argument(
         "--no-background", action="store_true", help="do not fit a flat background"
     )
+    ap.add_argument("--plot", type=Path, help="write a figure of the fits")
     args = ap.parse_args()
 
     pripps = pripps_binary()
@@ -182,15 +318,21 @@ def main():
         "| Entry | Protein | D2O | Beads | pripps χ²/N | c₁ | c₂ | b | CRYSON | Pepsi-SANS |"
     )
     print("|---|---|---|---|---|---|---|---|---|---|")
+    results = []
     for sid, protein, d2o in ENTRIES:
         if args.only and sid not in args.only:
             continue
         folder, beads, fits = prepare(sid, args.refetch)
         chi2, (c1, c2, b) = run_pripps(pripps, folder, d2o, not args.no_background)
+        results.append((sid, protein, d2o, chi2, folder))
         print(
             f"| {sid} | {protein} | {d2o:.0%} | {beads} | {chi2:.2f} | {c1} | {c2} | {b} "
             f"| {fits.get('CRYSON', float('nan')):.2f} | {fits.get('Pepsi-SANS', float('nan')):.2f} |"
         )
+
+    if args.plot:
+        plot_fits(results, args.plot)
+        print(f"\nWrote {args.plot}")
 
 
 if __name__ == "__main__":
