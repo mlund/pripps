@@ -305,6 +305,37 @@ pripps -a assets/poly_amino_acid_neutron.yaml --radiation neutron --d2o 1.0 \
   (vacuum, `--num-molecules`), each bead scatters F − ρ·V_excl, as in
   `BoxScatterer`: unlike X-rays, a neutron run is never in vacuum.
 
+#### Validation against SANS data
+
+`scripts/sasbdb_sans.py` fits the residue beads to the consensus SANS
+curves of [Trewhella et al. 2022](https://doi.org/10.1107/S2059798322009184),
+which are merged from four instruments and deposited in
+[SASBDB](https://www.sasbdb.org) together with the depositors' models.
+It uses per-kind excluded volume, SASA hydration and a flat background.
+The paper found that an additive constant was needed to correct solvent
+subtraction. The CRYSON and Pepsi-SANS χ² are the depositors' fits on the
+same curves.
+
+| SASBDB | Protein | D₂O | Beads | pripps χ²/N | CRYSON | Pepsi-SANS |
+|---|---|---|---|---|---|---|
+| SASDPU4 | RNase A | 100 % | 124 | 2.56 | 4.46 | 3.24 |
+| SASDPV4 | lysozyme | 100 % | 129 | 1.38 | 1.79 | 1.50 |
+| SASDPW4 | xylanase | 100 % | 190 | 4.20 | 5.41 | 7.44 |
+| SASDPX4 | urate oxidase | 100 % | 1204 | 10.9 | 19.0 | 15.9 |
+| SASDPY4 | xylose isomerase | 100 % | 1552 | 6.63 | 7.49 | 26.8 |
+| SASDPZ4 | lysozyme | 0 % | 129 | 2.53 | 3.85 | 2.94 |
+
+- Exchange is the default φ = 0.9, and the curves are not smeared, since
+  they are merges with no single resolution.
+- Over q ≤ 0.6 Å⁻¹, c₁ and c₂ trade off: χ² is reliable, but the two
+  parameters are not. In H₂O the excluded and hydration terms are small,
+  so both are barely determined.
+- Waters, ions and ligands in the models are dropped, and pyroglutamate is
+  modelled as GLN.
+
+SASBDB data are free of copyright restrictions; please credit the
+depositors and SASBDB ([Kikhney et al. 2020](https://doi.org/10.1002/pro.3731)).
+
 ### Excluded-volume models
 
 The excluded volume accounts for bulk solvent displaced by the
