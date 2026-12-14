@@ -99,7 +99,8 @@ pub struct SolventConfig {
     pub hydration: Hydration,
     /// Bulk solvent electron density, in e/Å³. The `Default` value is
     /// 0.334, which is pure water at 4 °C and the standard reference
-    /// density used by CRYSOL and PepsiSAXS.
+    /// density used by CRYSOL and PepsiSAXS. Ignored for neutrons, where
+    /// the D2O fraction of [`crate::Radiation`] sets the density.
     pub bulk_electron_density: f64,
 }
 

@@ -378,6 +378,7 @@ impl Tables {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Radiation;
     use crate::formfactor::formfactors_from_yaml_str;
     use approx::assert_relative_eq;
 
@@ -389,7 +390,9 @@ C: { formfactor: !Constant 1.3 }
 
     #[test]
     fn one_atom_scatters_its_form_factor_squared() {
-        let formfactors = formfactors_from_yaml_str("X: { formfactor: !Constant 0.5 }\n").unwrap();
+        let formfactors =
+            formfactors_from_yaml_str("X: { formfactor: !Constant 0.5 }\n", &Radiation::Xray)
+                .unwrap();
         let indices = [[1, 0, 0], [0, -2, 3], [-4, 1, -1]];
         let l = Vector3::new(30.0, 40.0, 50.0);
         let pos = [Vector3::new(1.3, -7.0, 22.5)];
@@ -484,7 +487,7 @@ C: { formfactor: !Constant 1.3 }
 
     #[test]
     fn mixed_kinds_match_brute_force_in_input_order() {
-        let formfactors = formfactors_from_yaml_str(YAML).unwrap();
+        let formfactors = formfactors_from_yaml_str(YAML, &Radiation::Xray).unwrap();
         let (indices, pos, kinds) = system(13);
         let rows = LatticeSum::new(&indices)
             .intensities(&pos, &kinds, &formfactors, 1, &L)
@@ -502,7 +505,7 @@ C: { formfactor: !Constant 1.3 }
     /// molecule: both must match, whatever the thread count.
     #[test]
     fn molecules_match_brute_force_self_term() {
-        let formfactors = formfactors_from_yaml_str(YAML).unwrap();
+        let formfactors = formfactors_from_yaml_str(YAML, &Radiation::Xray).unwrap();
         let (indices, pos, kinds) = system(15);
         let sum = LatticeSum::new(&indices);
         for threads in [1, 8] {
@@ -524,7 +527,7 @@ C: { formfactor: !Constant 1.3 }
     /// result, including tiles smaller than a row.
     #[test]
     fn tiling_in_q_matches_brute_force() {
-        let formfactors = formfactors_from_yaml_str(YAML).unwrap();
+        let formfactors = formfactors_from_yaml_str(YAML, &Radiation::Xray).unwrap();
         let (indices, pos, kinds) = system(15);
         let sum = LatticeSum::new(&indices);
         let pool = rayon::ThreadPoolBuilder::new()
@@ -553,7 +556,7 @@ C: { formfactor: !Constant 1.3 }
 
     #[test]
     fn repeated_calls_agree_bitwise() {
-        let formfactors = formfactors_from_yaml_str(YAML).unwrap();
+        let formfactors = formfactors_from_yaml_str(YAML, &Radiation::Xray).unwrap();
         let (indices, pos, kinds) = system(200);
         let sum = LatticeSum::new(&indices);
         for n_molecules in [1, 200] {

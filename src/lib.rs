@@ -33,6 +33,7 @@ mod lattice_sum;
 mod multipole;
 mod q_grid;
 mod q_sampler;
+mod radiation;
 mod solvent;
 mod structure;
 mod trajectory;
@@ -55,6 +56,10 @@ pub use q_grid::QGrid;
 /// (Vinterbladh), as YAML text for [`BoxScatterer`]; embedded so callers
 /// without a filesystem, such as the browser, have them.
 pub const RESIDUE_FORM_FACTORS: &str = include_str!("../assets/poly_amino_acid_combined.yaml");
+/// Neutron residue form factors, with excluded solvent per unit density, as
+/// YAML text for [`BoxScatterer::new_cpu_with`] under [`Radiation::Neutron`].
+pub const NEUTRON_RESIDUE_FORM_FACTORS: &str =
+    include_str!("../assets/poly_amino_acid_neutron.yaml");
 pub use debye::DebyeModel;
 pub use error::{Error, Result};
 pub use explicit::DirectModel;
@@ -63,6 +68,7 @@ pub use fit::{
     fit_parameters_grid_with_bounds, fit_parameters_with_bounds,
 };
 pub use multipole::MultipoleModel;
+pub use radiation::{Fraction, Radiation};
 pub use solvent::{ExcludedVolume, Hydration, SolventConfig};
 
 // Crate-internal: the form-factor table and atom-kind types are part of
@@ -227,7 +233,7 @@ pub struct TrajectoryOptions<'a> {
 impl Pripps {
     /// Construct from a single YAML form-factor definition file.
     pub fn from_yaml(path: &Path) -> Result<Self> {
-        Self::from_formfactors(read_formfactors(path)?)
+        Self::from_formfactors(read_formfactors(path, &Radiation::Xray)?)
     }
 
     /// Construct from one or more YAML form-factor definition files,
@@ -235,7 +241,19 @@ impl Pripps {
     /// the later file wins and a warning is logged. Symbolic specs (`!Alias` / `!United`
     /// / `!Linear`) may reference definitions from any of the files.
     pub fn from_yaml_files(paths: &[std::path::PathBuf]) -> Result<Self> {
-        Self::from_formfactors(read_formfactors_merged(paths)?)
+        Self::with_radiation(paths, Radiation::Xray)
+    }
+
+    /// As [`from_yaml_files`](Self::from_yaml_files), for files of the given
+    /// radiation. Under [`Radiation::Neutron`] every model uses the solvent's
+    /// scattering-length density, and [`SolventConfig::bulk_electron_density`]
+    /// is ignored.
+    ///
+    /// # Errors
+    /// I/O and YAML errors; [`Error::Usage`] if a file's `radiation:` header
+    /// differs from `radiation`.
+    pub fn with_radiation(paths: &[std::path::PathBuf], radiation: Radiation) -> Result<Self> {
+        Self::from_formfactors(read_formfactors_merged(paths, &radiation)?)
     }
 
     fn from_formfactors(formfactors: FormFactorMap) -> Result<Self> {
@@ -244,6 +262,17 @@ impl Pripps {
         }
 
         Ok(Self { formfactors })
+    }
+
+    /// `solvent` with its density in the units of the form factors.
+    fn effective_solvent(&self, solvent: &SolventConfig) -> SolventConfig {
+        SolventConfig {
+            bulk_electron_density: self
+                .formfactors
+                .radiation()
+                .solvent_density(solvent.bulk_electron_density),
+            ..solvent.clone()
+        }
     }
 
     fn atomkinds(&self) -> Vec<AtomKind> {
@@ -278,7 +307,13 @@ impl Pripps {
             sampler.q_values.len(),
         );
         let atoms_basis = multipole::SphericalBasis::new(&structure.pos, l_max);
-        multipole::build_model(&sampler, &structure, &atoms_basis, solvent, &l_max_per_q)
+        multipole::build_model(
+            &sampler,
+            &structure,
+            &atoms_basis,
+            &self.effective_solvent(solvent),
+            &l_max_per_q,
+        )
     }
 
     /// Prepare a stateful Debye fit. Caches the exact per-q Debye
@@ -300,7 +335,7 @@ impl Pripps {
             structure.pos.len(),
             sampler.q_values.len(),
         );
-        debye::build_model(&sampler, &structure, solvent)
+        debye::build_model(&sampler, &structure, &self.effective_solvent(solvent))
     }
 
     /// Prepare a stateful direct/explicit fit. Caches the complex
@@ -328,7 +363,7 @@ impl Pripps {
             &directions,
             &structure,
             &box_sides,
-            solvent,
+            &self.effective_solvent(solvent),
         )
     }
 
@@ -361,7 +396,8 @@ impl Pripps {
             structure.box_sides = Some(Vector3::from(box_sides));
         }
 
-        let active_solvent = solvent.filter(|cfg| cfg.is_active());
+        let solvent = solvent.map(|cfg| self.effective_solvent(cfg));
+        let active_solvent = solvent.as_ref().filter(|cfg| cfg.is_active());
 
         // `--num-molecules N` (effective structure factor) needs the explicit
         // periodic-box method, vacuum, and an integer N. Validate up front so a
@@ -674,6 +710,75 @@ mod tests {
             multipole_one_shot.total,
             multipole_model.intensity(scale, 0.0).total
         );
+    }
+
+    fn neutron(d2o: f64) -> Radiation {
+        Radiation::Neutron {
+            d2o: Fraction::new(d2o).unwrap(),
+            exchange: Fraction::new(0.9).unwrap(),
+        }
+    }
+
+    /// Forward intensity of 4lzt beads with per-kind excluded solvent.
+    fn neutron_forward_intensity(d2o: f64, bulk_electron_density: f64) -> f64 {
+        let yaml = std::path::PathBuf::from("assets/poly_amino_acid_neutron.yaml");
+        let pripps = Pripps::with_radiation(&[yaml], neutron(d2o)).unwrap();
+        let solvent = SolventConfig {
+            excluded: ExcludedVolume::PerKind { volume_scale: 1.0 },
+            bulk_electron_density,
+            ..Default::default()
+        };
+        let xyz = std::path::PathBuf::from("tests/lysozyme/4lzt.xyz");
+        let scheme = IntensityScheme::Debye {
+            qmin: 0.0,
+            qmax: 0.1,
+            nq: 2,
+        };
+        pripps
+            .intensity(scheme, &xyz, None, None, Some(&solvent), None)
+            .unwrap()
+            .total[0]
+    }
+
+    // Invariant I6: the X-ray constructors are unchanged.
+    #[test]
+    fn xray_radiation_matches_from_yaml() {
+        let (pripps, xyz) = yaml_and_xyz();
+        let yaml = std::path::PathBuf::from("assets/poly_amino_acid.yaml");
+        let explicit = Pripps::with_radiation(&[yaml], Radiation::Xray).unwrap();
+        let solvent = SolventConfig {
+            excluded: ExcludedVolume::PerKind { volume_scale: 1.0 },
+            ..Default::default()
+        };
+        let a = pripps.debye_model(&xyz, 0.0, 0.3, 8, &solvent).unwrap();
+        let b = explicit.debye_model(&xyz, 0.0, 0.3, 8, &solvent).unwrap();
+        assert_eq!(a.intensity(1.0, 0.0), b.intensity(1.0, 0.0));
+    }
+
+    // Invariant I1: under neutron the density comes from x_D, never from
+    // the electron density.
+    #[test]
+    fn neutron_ignores_bulk_electron_density() {
+        assert_eq!(
+            neutron_forward_intensity(0.2, 0.334),
+            neutron_forward_intensity(0.2, 99.0)
+        );
+    }
+
+    // Invariants I3, I5: contrast vanishes at the model's match point, 45.3 %
+    // D2O at 90 % exchange (generator, Σb(u) = ρ(x)·ΣV).
+    #[test]
+    fn neutron_forward_intensity_vanishes_at_match_point() {
+        let h2o = neutron_forward_intensity(0.0, 0.334);
+        let d2o = neutron_forward_intensity(1.0, 0.334);
+        let matched = neutron_forward_intensity(0.453, 0.334);
+        assert!(matched < 1e-4 * h2o, "{matched} vs {h2o}");
+        assert!(matched < 1e-4 * d2o, "{matched} vs {d2o}");
+        // Contrast (10⁻⁶ Å⁻²): protein 1.94 → 3.38 against water −0.56 → 6.40,
+        // so I(0) in D2O is (3.02 / 2.50)² ≈ 1.46 times that in H2O.
+        approx::assert_relative_eq!(d2o / h2o, 1.46, max_relative = 0.03);
+        let near = |x: f64| neutron_forward_intensity(x, 0.334);
+        assert!(near(0.43) > matched && near(0.48) > matched);
     }
 
     fn yaml_and_xyz() -> (Pripps, std::path::PathBuf) {

@@ -1257,5 +1257,5 @@ H2O:
   {
     radius: 1.92757,
     formfactor:
-      !Exchange { by: Solvent, h: !Constant { value: -1.675 }, m: !Constant { value: 8.735 }, d: !Constant { value: 19.145 } },
+      !Exchange { by: Solvent, h: !Constant -1.675, m: !Constant 8.735, d: !Constant 19.145 },
   }

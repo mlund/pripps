@@ -7,7 +7,7 @@
 use crate::explicit::DirectTransform;
 use crate::formfactor::{FormFactorMap, formfactors_from_yaml_str};
 use crate::structure::Structure;
-use crate::{AtomKind, Error, FindByName, IntensityCalculator, QGrid, Result, Vector3};
+use crate::{AtomKind, Error, FindByName, IntensityCalculator, QGrid, Radiation, Result, Vector3};
 
 /// Box intensity and per-molecule self term, averaged over q-vectors of
 /// equal length. `S_eff = total / self_term`; `P = self_term / n_molecules`.
@@ -48,7 +48,27 @@ impl BoxScatterer {
         n_molecules: usize,
         grid: QGrid,
     ) -> Result<Self> {
-        let (formfactors, ids) = prepare(formfactors_yaml, molecule_kinds, n_molecules)?;
+        Self::new_gpu_with(
+            formfactors_yaml,
+            Radiation::Xray,
+            molecule_kinds,
+            n_molecules,
+            grid,
+        )
+        .await
+    }
+
+    /// GPU version of [`new_cpu_with`](Self::new_cpu_with).
+    #[cfg(feature = "gpu")]
+    pub async fn new_gpu_with(
+        formfactors_yaml: &str,
+        radiation: Radiation,
+        molecule_kinds: &[impl AsRef<str>],
+        n_molecules: usize,
+        grid: QGrid,
+    ) -> Result<Self> {
+        let (formfactors, ids) =
+            prepare(formfactors_yaml, &radiation, molecule_kinds, n_molecules)?;
         let transform = crate::gpu::GpuDirectTransform::new_async(formfactors, grid.clone())
             .await?
             .with_num_molecules(n_molecules);
@@ -72,7 +92,32 @@ impl BoxScatterer {
         n_molecules: usize,
         grid: QGrid,
     ) -> Result<Self> {
-        let (formfactors, ids) = prepare(formfactors_yaml, molecule_kinds, n_molecules)?;
+        Self::new_cpu_with(
+            formfactors_yaml,
+            Radiation::Xray,
+            molecule_kinds,
+            n_molecules,
+            grid,
+        )
+    }
+
+    /// As [`new_cpu`](Self::new_cpu), for a form-factor file of `radiation`
+    /// such as [`crate::NEUTRON_RESIDUE_FORM_FACTORS`]. Under neutrons each
+    /// bead scatters with its excluded solvent subtracted, at the solvent
+    /// density that the D2O fraction gives.
+    ///
+    /// # Errors
+    /// As [`new_cpu`](Self::new_cpu); also [`Error::Usage`] if the file is
+    /// for another radiation.
+    pub fn new_cpu_with(
+        formfactors_yaml: &str,
+        radiation: Radiation,
+        molecule_kinds: &[impl AsRef<str>],
+        n_molecules: usize,
+        grid: QGrid,
+    ) -> Result<Self> {
+        let (formfactors, ids) =
+            prepare(formfactors_yaml, &radiation, molecule_kinds, n_molecules)?;
         let transform =
             DirectTransform::from_grid(formfactors, grid.clone()).with_num_molecules(n_molecules);
         Ok(Self {
@@ -128,6 +173,7 @@ impl BoxScatterer {
 /// can't drift apart.
 fn prepare(
     formfactors_yaml: &str,
+    radiation: &Radiation,
     molecule_kinds: &[impl AsRef<str>],
     n_molecules: usize,
 ) -> Result<(FormFactorMap, Vec<usize>)> {
@@ -136,7 +182,13 @@ fn prepare(
             "a box needs at least one molecule with one bead",
         ));
     }
-    let formfactors = formfactors_from_yaml_str(formfactors_yaml)?;
+    let formfactors = formfactors_from_yaml_str(formfactors_yaml, radiation)?;
+    // Box scattering has no separate solvent term. X-ray box tables already
+    // fold it in; neutron ones can't, since it depends on x_D.
+    let formfactors = match radiation {
+        Radiation::Xray => formfactors,
+        Radiation::Neutron { .. } => formfactors.with_excluded_solvent_subtracted()?,
+    };
     let ids = box_ids(&formfactors, molecule_kinds, n_molecules)?;
     Ok((formfactors, ids))
 }
@@ -446,8 +498,11 @@ mod tests {
         let xyz_path = dir.path().join("box.xyz");
         std::fs::write(&xyz_path, xyz).unwrap();
 
-        let formfactors =
-            crate::formfactor::read_formfactors(std::path::Path::new(yaml_path)).unwrap();
+        let formfactors = crate::formfactor::read_formfactors(
+            std::path::Path::new(yaml_path),
+            &crate::Radiation::Xray,
+        )
+        .unwrap();
         let atomkinds: Vec<_> = formfactors.kinds().cloned().collect();
         let mut structure = Structure::from_file(&xyz_path, &atomkinds).unwrap();
         structure.box_sides = Some(Vector3::from([l; 3]));
@@ -462,6 +517,78 @@ mod tests {
         assert_eq!(result.q, reference.q);
         assert_eq!(result.total, reference.total);
         assert_eq!(Some(result.self_term), reference.self_term);
+    }
+
+    fn neutron(d2o: f64) -> Radiation {
+        Radiation::Neutron {
+            d2o: crate::Fraction::new(d2o).unwrap(),
+            exchange: crate::Fraction::new(1.0).unwrap(),
+        }
+    }
+
+    // Invariant I5: a neutron bead scatters as F − ρ(x_D)·V. Linear in u
+    // (m is the mean), so F(u) = 10 + 10u exactly.
+    #[test]
+    fn neutron_bead_subtracts_its_excluded_solvent() {
+        const YAML: &str = "radiation: neutron\n\
+            X: { formfactor: !Exchange { h: !Constant 10.0, m: !Constant 15.0, d: !Constant 20.0 }, \
+                 excluded_solvent: !Constant 100.0 }\n";
+        for x in [0.0, 0.42, 1.0] {
+            let radiation = neutron(x);
+            let scatterer =
+                BoxScatterer::new_cpu_with(YAML, radiation, &["X"], 1, QGrid::miller(1)).unwrap();
+            let result = evaluate(&scatterer, &[[0.0; 3]], 40.0);
+            let amplitude = 10.0 + 10.0 * x - 100.0 * radiation.solvent_density(f64::NAN);
+            for (total, self_term) in result.total.iter().zip(&result.self_term) {
+                approx::assert_relative_eq!(*total, amplitude * amplitude, max_relative = 1e-12);
+                approx::assert_relative_eq!(
+                    *self_term,
+                    amplitude * amplitude,
+                    max_relative = 1e-12
+                );
+            }
+        }
+    }
+
+    // Invariants I1, I6: an X-ray box is unchanged by the explicit radiation,
+    // and a neutron file is refused for X-rays.
+    #[test]
+    fn radiation_constructor_keeps_xray_and_checks_the_file() {
+        let positions = [[0.0; 3], [10.0, 0.0, 0.0]];
+        let old = BoxScatterer::new_cpu(UNIT, &["X"], 2, QGrid::miller(2)).unwrap();
+        let new =
+            BoxScatterer::new_cpu_with(UNIT, Radiation::Xray, &["X"], 2, QGrid::miller(2)).unwrap();
+        assert_eq!(
+            evaluate(&old, &positions, 40.0),
+            evaluate(&new, &positions, 40.0)
+        );
+        assert!(
+            BoxScatterer::new_cpu(
+                crate::NEUTRON_RESIDUE_FORM_FACTORS,
+                &["ALA"],
+                1,
+                QGrid::miller(1)
+            )
+            .is_err()
+        );
+        assert!(
+            BoxScatterer::new_cpu_with(UNIT, neutron(1.0), &["X"], 1, QGrid::miller(1)).is_err()
+        );
+    }
+
+    #[test]
+    fn neutron_residue_box_is_finite() {
+        let kinds = ["LYS", "GLY"];
+        let scatterer = BoxScatterer::new_cpu_with(
+            crate::NEUTRON_RESIDUE_FORM_FACTORS,
+            neutron(1.0),
+            &kinds,
+            1,
+            QGrid::miller(1),
+        )
+        .unwrap();
+        let result = evaluate(&scatterer, &[[0.0; 3], [3.8, 0.0, 0.0]], 200.0);
+        assert!(result.total.iter().all(|i| i.is_finite() && *i > 0.0));
     }
 
     #[test]
