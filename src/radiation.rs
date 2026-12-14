@@ -20,8 +20,12 @@ const WATER_MOLECULAR_VOLUME: f64 = 29.9;
 /// Default exchanged fraction of labile H, φ: typical for a protein in D2O.
 pub const DEFAULT_EXCHANGE: f64 = 0.9;
 
-/// A number in `[0, 1]`, such as a D2O or exchange fraction.
-#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+/// A number in `[0, 1]`, such as a D2O or exchange fraction. Serialized as
+/// the bare number and validated on reading.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "f64", into = "f64")]
 pub struct Fraction(f64);
 
 impl Fraction {
@@ -43,8 +47,26 @@ impl Fraction {
     }
 }
 
+impl TryFrom<f64> for Fraction {
+    type Error = Error;
+
+    fn try_from(x: f64) -> Result<Self> {
+        Self::new(x)
+    }
+}
+
+impl From<Fraction> for f64 {
+    fn from(fraction: Fraction) -> Self {
+        fraction.get()
+    }
+}
+
 /// The radiation a form-factor table describes, and for neutrons the solvent.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Serialized tagged by `kind`: `{kind: xray}` or
+/// `{kind: neutron, d2o: …, exchange: …}`; `exchange` defaults to
+/// [`DEFAULT_EXCHANGE`] and unknown keys are refused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", try_from = "StoredRadiation")]
 pub enum Radiation {
     /// Electron counts; solvent density in e/Å³.
     #[default]
@@ -56,6 +78,44 @@ pub enum Radiation {
         /// Fraction of labile H (on N, O, S) that exchanges with the solvent, φ.
         exchange: Fraction,
     },
+}
+
+/// A stored [`Radiation`] before its keys are checked against its kind.
+/// Read through this, as serde ignores extra keys on the unit variant `Xray`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRadiation {
+    kind: RadiationKind,
+    #[serde(default, deserialize_with = "present")]
+    d2o: Option<Fraction>,
+    #[serde(default, deserialize_with = "present")]
+    exchange: Option<Fraction>,
+}
+
+/// A key that is present must hold a fraction; only an omitted key is `None`.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Fraction>, D::Error> {
+    <Fraction as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<StoredRadiation> for Radiation {
+    type Error = Error;
+
+    fn try_from(stored: StoredRadiation) -> Result<Self> {
+        match (stored.kind, stored.d2o, stored.exchange) {
+            (RadiationKind::Xray, None, None) => Ok(Self::Xray),
+            (RadiationKind::Xray, ..) => Err(Error::validation(
+                "d2o and exchange are for neutron radiation only",
+            )),
+            (RadiationKind::Neutron, Some(d2o), exchange) => {
+                Self::neutron(d2o.get(), exchange.map(Fraction::get))
+            }
+            (RadiationKind::Neutron, None, _) => {
+                Err(Error::validation("neutron radiation needs d2o"))
+            }
+        }
+    }
 }
 
 impl Radiation {
@@ -162,5 +222,71 @@ mod tests {
         );
         assert!(Radiation::neutron(1.2, None).is_err());
         assert!(Radiation::neutron(0.5, Some(-0.1)).is_err());
+    }
+
+    proptest::proptest! {
+        // Invariant I2: a stored number reads as a fraction iff it is in
+        // [0, 1], and then writes back unchanged.
+        #[test]
+        fn fraction_round_trips_iff_in_unit_interval(x in -1.0..2.0_f64) {
+            let text = yaml_serde::to_string(&x).unwrap();
+            let read = yaml_serde::from_str::<Fraction>(&text);
+            proptest::prop_assert_eq!(read.is_ok(), (0.0..=1.0).contains(&x));
+            if let Ok(fraction) = read {
+                proptest::prop_assert_eq!(fraction.get(), x);
+                proptest::prop_assert_eq!(yaml_serde::to_string(&fraction).unwrap(), text);
+            }
+        }
+    }
+
+    #[test]
+    fn radiation_round_trips_tagged_by_kind() {
+        let xray = yaml_serde::to_string(&Radiation::Xray).unwrap();
+        assert_eq!(xray, "kind: xray\n");
+        assert_eq!(
+            yaml_serde::from_str::<Radiation>(&xray).unwrap(),
+            Radiation::Xray
+        );
+        let neutron = neutron(0.3, 0.7);
+        let text = yaml_serde::to_string(&neutron).unwrap();
+        assert_eq!(text, "kind: neutron\nd2o: 0.3\nexchange: 0.7\n");
+        assert_eq!(yaml_serde::from_str::<Radiation>(&text).unwrap(), neutron);
+    }
+
+    // As `Radiation::neutron`, a stored neutron radiation without `exchange`
+    // takes the default.
+    #[test]
+    fn stored_exchange_defaults_as_in_the_constructor() {
+        let read: Radiation = yaml_serde::from_str("kind: neutron\nd2o: 0.3\n").unwrap();
+        assert_eq!(read, Radiation::neutron(0.3, None).unwrap());
+    }
+
+    // A misspelled or misplaced key is refused rather than dropped.
+    #[test]
+    fn unknown_radiation_keys_are_refused() {
+        for text in [
+            "kind: xray\nd2o: 1.0\n",
+            "kind: neutron\nd2o: 0.3\nexhange: 0.5\n",
+        ] {
+            assert!(yaml_serde::from_str::<Radiation>(text).is_err(), "{text}");
+        }
+    }
+
+    // A null fraction is refused, not read as an omitted key.
+    #[test]
+    fn null_fractions_are_refused() {
+        for text in [
+            "kind: xray\nd2o: ~\n",
+            "kind: neutron\nd2o: ~\n",
+            "kind: neutron\nd2o: 0.3\nexchange: ~\n",
+        ] {
+            assert!(yaml_serde::from_str::<Radiation>(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn radiation_with_a_bad_fraction_is_refused() {
+        let text = "kind: neutron\nd2o: 1.5\nexchange: 0.9\n";
+        assert!(yaml_serde::from_str::<Radiation>(text).is_err());
     }
 }
