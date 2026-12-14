@@ -34,6 +34,7 @@ mod multipole;
 mod q_grid;
 mod q_sampler;
 mod radiation;
+mod resolution;
 mod solvent;
 mod structure;
 mod trajectory;
@@ -64,11 +65,13 @@ pub use debye::DebyeModel;
 pub use error::{Error, Result};
 pub use explicit::DirectModel;
 pub use fit::{
-    DEFAULT_C1_BOUNDS, DEFAULT_C2_BOUNDS, ExpData, FitResult, fit_parameters, fit_parameters_grid,
-    fit_parameters_grid_with_bounds, fit_parameters_with_bounds,
+    DEFAULT_C1_BOUNDS, DEFAULT_C2_BOUNDS, DEFAULT_C2_BOUNDS_NEUTRON, ExpData, FitOptions,
+    FitResult, Residual, Search, fit_parameters, fit_parameters_grid,
+    fit_parameters_grid_with_bounds, fit_parameters_with, fit_parameters_with_bounds,
 };
 pub use multipole::MultipoleModel;
 pub use radiation::{Fraction, Radiation};
+pub use resolution::smear;
 pub use solvent::{ExcludedVolume, Hydration, SolventConfig};
 
 // Crate-internal: the form-factor table and atom-kind types are part of

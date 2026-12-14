@@ -314,13 +314,24 @@ pub fn do_main() -> Result<()> {
     pretty_env_logger::init();
 
     let pripps = Pripps::from_yaml_files(&args.atomfiles)?;
-    let fit_method = args.fit_method;
-    let fit_c1_points = args.fit_c1_points;
-    let fit_c2_points = args.fit_c2_points;
-    let fit_c1_bounds =
-        fit_bounds_or_default(args.fit_c1_bounds.as_deref(), crate::fit::DEFAULT_C1_BOUNDS);
-    let fit_c2_bounds =
-        fit_bounds_or_default(args.fit_c2_bounds.as_deref(), crate::fit::DEFAULT_C2_BOUNDS);
+    let fit_options = crate::fit::FitOptions {
+        c1_bounds: fit_bounds_or_default(
+            args.fit_c1_bounds.as_deref(),
+            crate::fit::DEFAULT_C1_BOUNDS,
+        ),
+        c2_bounds: fit_bounds_or_default(
+            args.fit_c2_bounds.as_deref(),
+            crate::fit::DEFAULT_C2_BOUNDS,
+        ),
+        search: match args.fit_method {
+            FitMethod::NelderMead => crate::fit::Search::NelderMead,
+            FitMethod::Grid => crate::fit::Search::Grid {
+                c1_points: args.fit_c1_points,
+                c2_points: args.fit_c2_points,
+            },
+        },
+        ..Default::default()
+    };
 
     let (scheme, box_override, solvent) = command_to_scheme(args.command)?;
 
@@ -336,14 +347,10 @@ pub fn do_main() -> Result<()> {
                 nq,
             } => {
                 let model = pripps.debye_model(&args.input, 0.0, exp.q_max(), nq, &solvent)?;
-                let result = fit_parameters_with_method(
-                    fit_method,
-                    fit_c1_points,
-                    fit_c2_points,
-                    fit_c1_bounds,
-                    fit_c2_bounds,
+                let result = crate::fit::fit_parameters_with(
                     &exp,
                     |c1, c2| model.intensity(c1, c2),
+                    &fit_options,
                 )?;
                 log::info!(
                     "Fitted volume_scale={:.4}, contrast_density={:.4} (χ²/N = {:.4})",
@@ -352,7 +359,7 @@ pub fn do_main() -> Result<()> {
                     result.chi2
                 );
                 let out = model.intensity(result.volume_scale, result.contrast_density);
-                crate::fit::write_fit_csv(&args.output, &exp, &out, result.scale)?;
+                crate::fit::write_fit_csv(&args.output, &exp, &out, &fit_options, &result)?;
             }
             // Fitting always uses the cached CPU DirectModel; the GPU path is
             // for trajectory averaging, not the (c1, c2) optimisation loop.
@@ -361,14 +368,10 @@ pub fn do_main() -> Result<()> {
                     crate::Error::usage("direct fitting requires box side lengths")
                 })?;
                 let model = pripps.direct_model(&args.input, pmax, box_sides, &solvent)?;
-                let result = fit_parameters_with_method(
-                    fit_method,
-                    fit_c1_points,
-                    fit_c2_points,
-                    fit_c1_bounds,
-                    fit_c2_bounds,
+                let result = crate::fit::fit_parameters_with(
                     &exp,
                     |c1, c2| model.intensity(c1, c2),
+                    &fit_options,
                 )?;
                 log::info!(
                     "Fitted volume_scale={:.4}, contrast_density={:.4} (χ²/N = {:.4})",
@@ -377,7 +380,7 @@ pub fn do_main() -> Result<()> {
                     result.chi2
                 );
                 let out = model.intensity(result.volume_scale, result.contrast_density);
-                crate::fit::write_fit_csv(&args.output, &exp, &out, result.scale)?;
+                crate::fit::write_fit_csv(&args.output, &exp, &out, &fit_options, &result)?;
             }
             IntensityScheme::Multipole {
                 qmin: _,
@@ -387,14 +390,10 @@ pub fn do_main() -> Result<()> {
             } => {
                 let model =
                     pripps.multipole_model(&args.input, 0.0, exp.q_max(), nq, l_max, &solvent)?;
-                let result = fit_parameters_with_method(
-                    fit_method,
-                    fit_c1_points,
-                    fit_c2_points,
-                    fit_c1_bounds,
-                    fit_c2_bounds,
+                let result = crate::fit::fit_parameters_with(
                     &exp,
                     |c1, c2| model.intensity(c1, c2),
+                    &fit_options,
                 )?;
                 log::info!(
                     "Fitted volume_scale={:.4}, contrast_density={:.4} (χ²/N = {:.4})",
@@ -403,7 +402,7 @@ pub fn do_main() -> Result<()> {
                     result.chi2
                 );
                 let out = model.intensity(result.volume_scale, result.contrast_density);
-                crate::fit::write_fit_csv(&args.output, &exp, &out, result.scale)?;
+                crate::fit::write_fit_csv(&args.output, &exp, &out, &fit_options, &result)?;
             }
         };
     } else {
@@ -428,28 +427,6 @@ pub fn do_main() -> Result<()> {
     }
 
     Ok(())
-}
-
-fn fit_parameters_with_method<F>(
-    method: FitMethod,
-    c1_points: usize,
-    c2_points: usize,
-    c1_bounds: (f64, f64),
-    c2_bounds: (f64, f64),
-    exp: &crate::fit::ExpData,
-    eval: F,
-) -> Result<crate::fit::FitResult>
-where
-    F: Fn(f64, f64) -> Intensity,
-{
-    match method {
-        FitMethod::NelderMead => {
-            crate::fit::fit_parameters_with_bounds(exp, eval, c1_bounds, c2_bounds)
-        }
-        FitMethod::Grid => crate::fit::fit_parameters_grid_with_bounds(
-            exp, eval, c1_points, c2_points, c1_bounds, c2_bounds,
-        ),
-    }
 }
 
 fn fit_bounds_or_default(values: Option<&[f64]>, default: (f64, f64)) -> (f64, f64) {
