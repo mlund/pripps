@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use ::pripps::{
     DEFAULT_C1_BOUNDS, DEFAULT_C2_BOUNDS, DebyeModel, DirectModel, ExcludedVolume, ExpData,
-    FitResult, Hydration, Intensity, IntensityScheme, MultipoleModel, Pripps, SolventConfig,
-    TrajectoryOptions, fit_parameters_grid_with_bounds, fit_parameters_with_bounds,
+    FitOptions, FitResult, Hydration, Intensity, IntensityScheme, MultipoleModel, Pripps,
+    Radiation, Residual, Search, SolventConfig, TrajectoryOptions, fit_parameters_with,
 };
 
 // ----------------------------------------------------------------------------
@@ -295,10 +295,20 @@ impl PyFitResult {
         self.inner.scale
     }
 
+    /// Fitted flat background (0 unless `background=True`).
+    #[getter]
+    fn background(&self) -> f64 {
+        self.inner.background
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "FitResult(volume_scale={:.4}, contrast_density={:.4}, chi2={:.4}, scale={:.4e})",
-            self.inner.volume_scale, self.inner.contrast_density, self.inner.chi2, self.inner.scale
+            "FitResult(volume_scale={:.4}, contrast_density={:.4}, chi2={:.4}, scale={:.4e}, background={:.4e})",
+            self.inner.volume_scale,
+            self.inner.contrast_density,
+            self.inner.chi2,
+            self.inner.scale,
+            self.inner.background
         )
     }
 }
@@ -325,8 +335,20 @@ impl PyPripps {
     /// of paths (`Pripps(["base.yaml", "override.yaml"])`). Multiple files
     /// are merged in order; when a species appears in more than one file
     /// the last one listed wins (a warning is logged for each override).
+    ///
+    /// `radiation="neutron"` needs neutron form-factor files and the D2O
+    /// fraction `d2o`; `exchange` is the exchanged fraction of labile H
+    /// (default 0.9). Neutron models use the solvent scattering-length
+    /// density and ignore `bulk_electron_density`.
     #[new]
-    fn new(atomfile: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (atomfile, *, radiation = "xray", d2o = None, exchange = None))]
+    fn new(
+        atomfile: &Bound<'_, PyAny>,
+        radiation: &str,
+        d2o: Option<f64>,
+        exchange: Option<f64>,
+    ) -> PyResult<Self> {
+        let radiation = radiation_from(radiation, d2o, exchange)?;
         let paths: Vec<PathBuf> = if let Ok(single) = atomfile.extract::<String>() {
             vec![single.into()]
         } else if let Ok(many) = atomfile.extract::<Vec<String>>() {
@@ -336,7 +358,7 @@ impl PyPripps {
                 "`atomfile` must be a str or a list of str",
             ));
         };
-        Pripps::from_yaml_files(&paths)
+        Pripps::with_radiation(&paths, radiation)
             .map(Self)
             .map_err(into_py_err)
     }
@@ -622,7 +644,14 @@ macro_rules! cached_model {
             /// (unweighted χ²). Grid options are ignored by Nelder-Mead
             /// except for `c1_bounds` / `c2_bounds`, which apply to both
             /// methods.
-            #[pyo3(signature = (q, intensity, sigma = None, *, method = None, c1_points = 151, c2_points = 101, c1_bounds = None, c2_bounds = None))]
+            ///
+            /// `background=True` fits a flat background with the scale.
+            /// `residual` is `"linear"` (χ²), `"log"` (χ² of ln I) or
+            /// `"huber"` (threshold `huber_delta`, σ units). Passing the
+            /// Gaussian resolution `sigma_q` smears the theory, which then
+            /// must reach `max(q + 3·sigma_q)`.
+            #[allow(clippy::too_many_arguments)]
+            #[pyo3(signature = (q, intensity, sigma = None, *, method = None, c1_points = 151, c2_points = 101, c1_bounds = None, c2_bounds = None, background = false, residual = "linear", huber_delta = 1.345, sigma_q = None))]
             fn fit(
                 &self,
                 q: Vec<f64>,
@@ -633,20 +662,37 @@ macro_rules! cached_model {
                 c2_points: usize,
                 c1_bounds: Option<(f64, f64)>,
                 c2_bounds: Option<(f64, f64)>,
+                background: bool,
+                residual: &str,
+                huber_delta: f64,
+                sigma_q: Option<Vec<f64>>,
             ) -> PyResult<PyFitResult> {
-                run_fit(
-                    q,
-                    intensity,
-                    sigma,
-                    method
-                        .as_ref()
-                        .map_or(Ok(PyFitMethod::NelderMead), fit_method_from)?,
-                    c1_points,
-                    c2_points,
-                    c1_bounds,
-                    c2_bounds,
-                    |c1, c2| self.0.intensity(c1, c2),
-                )
+                let search = match method
+                    .as_ref()
+                    .map_or(Ok(PyFitMethod::NelderMead), fit_method_from)?
+                {
+                    PyFitMethod::NelderMead => Search::NelderMead,
+                    PyFitMethod::Grid => Search::Grid {
+                        c1_points,
+                        c2_points,
+                    },
+                };
+                let options = FitOptions {
+                    c1_bounds: c1_bounds.unwrap_or(DEFAULT_C1_BOUNDS),
+                    c2_bounds: c2_bounds.unwrap_or(DEFAULT_C2_BOUNDS),
+                    search,
+                    background,
+                    residual: residual_from(residual, huber_delta)?,
+                    smear: sigma_q.is_some(),
+                };
+                let mut exp = ExpData::from_arrays(q, intensity, sigma.unwrap_or_default())
+                    .map_err(into_py_err)?;
+                if let Some(sigma_q) = sigma_q {
+                    exp = exp.with_resolution(sigma_q).map_err(into_py_err)?;
+                }
+                fit_parameters_with(&exp, |c1, c2| self.0.intensity(c1, c2), &options)
+                    .map(|inner| PyFitResult { inner })
+                    .map_err(into_py_err)
             }
 
             /// The q grid the model was prepared over.
@@ -776,30 +822,38 @@ fn parse_box(o: &Bound<'_, PyAny>) -> PyResult<[f64; 3]> {
     ))
 }
 
-/// Run the selected core fit using `eval` as the per-parameter intensity
-/// evaluator.
-fn run_fit<F: Fn(f64, f64) -> Intensity>(
-    q: Vec<f64>,
-    intensity: Vec<f64>,
-    sigma: Option<Vec<f64>>,
-    method: PyFitMethod,
-    c1_points: usize,
-    c2_points: usize,
-    c1_bounds: Option<(f64, f64)>,
-    c2_bounds: Option<(f64, f64)>,
-    eval: F,
-) -> PyResult<PyFitResult> {
-    let exp = ExpData::from_arrays(q, intensity, sigma.unwrap_or_default()).map_err(into_py_err)?;
-    let c1_bounds = c1_bounds.unwrap_or(DEFAULT_C1_BOUNDS);
-    let c2_bounds = c2_bounds.unwrap_or(DEFAULT_C2_BOUNDS);
-    let inner = match method {
-        PyFitMethod::NelderMead => fit_parameters_with_bounds(&exp, eval, c1_bounds, c2_bounds),
-        PyFitMethod::Grid => {
-            fit_parameters_grid_with_bounds(&exp, eval, c1_points, c2_points, c1_bounds, c2_bounds)
+/// Parse the `radiation` / `d2o` / `exchange` constructor arguments.
+fn radiation_from(radiation: &str, d2o: Option<f64>, exchange: Option<f64>) -> PyResult<Radiation> {
+    match radiation.to_lowercase().as_str() {
+        "xray" | "x-ray" => {
+            if d2o.is_some() || exchange.is_some() {
+                return Err(PyValueError::new_err(
+                    "`d2o` and `exchange` need radiation=\"neutron\"",
+                ));
+            }
+            Ok(Radiation::Xray)
         }
+        "neutron" => Radiation::neutron(
+            d2o.ok_or_else(|| PyValueError::new_err("radiation=\"neutron\" needs `d2o`"))?,
+            exchange,
+        )
+        .map_err(into_py_err),
+        other => Err(PyValueError::new_err(format!(
+            "unknown radiation: {other} (expected `xray` or `neutron`)"
+        ))),
     }
-    .map_err(into_py_err)?;
-    Ok(PyFitResult { inner })
+}
+
+/// Parse the `residual` fit argument.
+fn residual_from(residual: &str, huber_delta: f64) -> PyResult<Residual> {
+    match residual.to_lowercase().as_str() {
+        "linear" => Ok(Residual::Linear),
+        "log" => Ok(Residual::Log),
+        "huber" => Ok(Residual::Huber(huber_delta)),
+        other => Err(PyValueError::new_err(format!(
+            "unknown residual: {other} (expected `linear`, `log` or `huber`)"
+        ))),
+    }
 }
 
 fn into_py_err(err: ::pripps::Error) -> PyErr {

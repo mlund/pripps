@@ -372,6 +372,43 @@ VAL:
           ],
       },
   }
+# Heme: Fe-porphyrin core (HEM) and propionate (HEP), wwPDB CCD HEM ideal coordinates.
+HEM:
+  {
+    radius: 5.209,
+    formfactor:
+      !Polynomial {
+        qrange: [0.0, 0.75],
+        coeff:
+          [
+            46.2297663895728,
+            0.0,
+            87.323994630887,
+            212.636580598907,
+            -1307.99494188702,
+            1627.30360154934,
+            -634.192625347006,
+          ],
+      },
+  }
+HEP:
+  {
+    radius: 2.758,
+    formfactor:
+      !Polynomial {
+        qrange: [0.0, 0.75],
+        coeff:
+          [
+            9.649416,
+            0.0,
+            11.4323025657105,
+            13.104644698439,
+            -62.6755332335813,
+            67.5377758020008,
+            -26.3975921607506,
+          ],
+      },
+  }
 H2O:
   {
     radius: 1.92757,

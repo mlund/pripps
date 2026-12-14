@@ -15,8 +15,10 @@
 //! Definition of command line interfaces (CLI)
 
 use crate::error::IoResultExt;
+use crate::fit::{ExpData, FitOptions, Residual, Search};
 use crate::{
-    ExcludedVolume, Hydration, Intensity, IntensityScheme, Pripps, Result, SolventConfig, cli,
+    Error, ExcludedVolume, Hydration, Intensity, IntensityScheme, Pripps, Radiation, Result,
+    SolventConfig, cli,
 };
 use clap::{Parser, Subcommand, ValueEnum, builder::styling::AnsiColor};
 
@@ -98,9 +100,10 @@ pub struct SolventArgs {
     /// Grid spacing (Å) for `--excluded grid`
     #[clap(long, default_value = "1.0")]
     excluded_spacing: f64,
-    /// Bulk solvent electron density (e/Å³)
-    #[clap(long, default_value = "0.334")]
-    bulk_electron_density: f64,
+    /// Bulk solvent electron density (e/Å³) [default: 0.334]. X-ray only:
+    /// neutron runs use the scattering-length density of the H2O/D2O mix.
+    #[clap(long)]
+    bulk_electron_density: Option<f64>,
     /// Hydration-shell model
     #[clap(long, value_enum, default_value_t = HydrationKind::Disabled)]
     hydration: HydrationKind,
@@ -126,7 +129,15 @@ pub struct SolventArgs {
 impl SolventArgs {
     /// Build a [`SolventConfig`], returning `None` when neither
     /// excluded volume nor hydration is active.
-    fn to_config(&self) -> Result<Option<SolventConfig>> {
+    ///
+    /// # Errors
+    /// [`Error::Usage`] if `--bulk-electron-density` is given for neutrons.
+    fn to_config(&self, radiation: &Radiation) -> Result<Option<SolventConfig>> {
+        if self.bulk_electron_density.is_some() && radiation != &Radiation::Xray {
+            return Err(Error::usage(
+                "--bulk-electron-density is X-ray only; neutrons use the solvent SLD",
+            ));
+        }
         let excluded = match self.excluded {
             ExcludedKind::Disabled => ExcludedVolume::Disabled,
             ExcludedKind::Fraser => ExcludedVolume::Fraser {
@@ -166,7 +177,9 @@ impl SolventArgs {
         let cfg = SolventConfig {
             excluded,
             hydration,
-            bulk_electron_density: self.bulk_electron_density,
+            bulk_electron_density: self
+                .bulk_electron_density
+                .unwrap_or(SolventConfig::default().bulk_electron_density),
         };
         Ok(cfg.is_active().then_some(cfg))
     }
@@ -213,6 +226,26 @@ pub enum FitMethod {
     Grid,
 }
 
+/// Radiation of the measurement; must match the atomfiles' `radiation:` header.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RadiationArg {
+    /// X-ray (SAXS): electron-count form factors
+    Xray,
+    /// Neutron (SANS): scattering-length form factors
+    Neutron,
+}
+
+/// Residual of the fit objective.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ResidualArg {
+    /// χ² of the intensities
+    Linear,
+    /// χ² of ln I (weights the tail more evenly)
+    Log,
+    /// Huber loss (robust to outliers), threshold --huber-delta
+    Huber,
+}
+
 #[derive(Parser)]
 #[clap(version, about, long_about = None, color = clap::ColorChoice::Auto)]
 #[command(styles=clap::builder::Styles::styled()
@@ -240,9 +273,37 @@ pub struct Args {
     #[clap(short = 'o', long, default_value = "intensity.csv")]
     output: PathBuf,
 
-    /// Experimental SAXS data (q, I, σ) for fitting c₁ and c₂
+    /// Radiation; neutron needs neutron atomfiles and --d2o
+    #[clap(long, value_enum, default_value_t = RadiationArg::Xray)]
+    radiation: RadiationArg,
+
+    /// D2O fraction of the solvent, 0–1 (neutron)
+    #[clap(long)]
+    d2o: Option<f64>,
+
+    /// Fraction of labile H that exchanges with the solvent, 0–1 (neutron) [default: 0.9]
+    #[clap(long)]
+    exchange: Option<f64>,
+
+    /// Experimental data (q, I, σ[, σ_q]) for fitting c₁ and c₂
     #[clap(short = 'f', long)]
     fit: Option<PathBuf>,
+
+    /// Fit a flat background b alongside the scale
+    #[clap(long, requires = "fit")]
+    background: bool,
+
+    /// Residual of the fit objective
+    #[clap(long, value_enum, default_value_t = ResidualArg::Linear, requires = "fit")]
+    residual: ResidualArg,
+
+    /// Huber threshold δ in σ units, for --residual huber
+    #[clap(long, default_value = "1.345", requires = "fit")]
+    huber_delta: f64,
+
+    /// Smear theory with the Gaussian resolution σ_q (4th data column)
+    #[clap(long, requires = "fit")]
+    smear: bool,
 
     /// Fitting method to use with --fit
     #[clap(long, value_enum, default_value_t = FitMethod::NelderMead, requires = "fit")]
@@ -267,6 +328,7 @@ pub struct Args {
     fit_c1_bounds: Option<Vec<f64>>,
 
     /// Bounds for fitted c₂ / hydration-shell contrast: LOWER UPPER
+    /// [default: 0 0.1 for X-ray, -0.1 0.1 for neutron]
     #[clap(
         long,
         value_names = ["LOWER", "UPPER"],
@@ -313,21 +375,25 @@ pub fn do_main() -> Result<()> {
     }
     pretty_env_logger::init();
 
-    let pripps = Pripps::from_yaml_files(&args.atomfiles)?;
-    let fit_method = args.fit_method;
-    let fit_c1_points = args.fit_c1_points;
-    let fit_c2_points = args.fit_c2_points;
-    let fit_c1_bounds =
-        fit_bounds_or_default(args.fit_c1_bounds.as_deref(), crate::fit::DEFAULT_C1_BOUNDS);
-    let fit_c2_bounds =
-        fit_bounds_or_default(args.fit_c2_bounds.as_deref(), crate::fit::DEFAULT_C2_BOUNDS);
+    let radiation = args.radiation()?;
+    let pripps = Pripps::with_radiation(&args.atomfiles, radiation)?;
+    let fit_options = args.fit_options();
 
-    let (scheme, box_override, solvent) = command_to_scheme(args.command)?;
+    let (scheme, box_override, solvent) = command_to_scheme(args.command, &radiation)?;
 
     if let Some(fit_path) = &args.fit {
         // Fit mode: optimise (c1, c2) against experimental data
-        let exp = crate::fit::ExpData::from_file(fit_path)?;
+        let exp = ExpData::from_file(fit_path)?;
         let solvent = solvent.unwrap_or_default();
+        // Smearing reads theory out to q + 3σ_q; the grid must reach there.
+        let qmax = if fit_options.smear {
+            exp.q_max_smeared()
+        } else {
+            exp.q_max()
+        };
+        let fit = |eval: &dyn Fn(f64, f64) -> Intensity| {
+            fit_and_write(&exp, eval, &fit_options, &args.output)
+        };
 
         match scheme {
             IntensityScheme::Debye {
@@ -335,49 +401,16 @@ pub fn do_main() -> Result<()> {
                 qmax: _,
                 nq,
             } => {
-                let model = pripps.debye_model(&args.input, 0.0, exp.q_max(), nq, &solvent)?;
-                let result = fit_parameters_with_method(
-                    fit_method,
-                    fit_c1_points,
-                    fit_c2_points,
-                    fit_c1_bounds,
-                    fit_c2_bounds,
-                    &exp,
-                    |c1, c2| model.intensity(c1, c2),
-                )?;
-                log::info!(
-                    "Fitted volume_scale={:.4}, contrast_density={:.4} (χ²/N = {:.4})",
-                    result.volume_scale,
-                    result.contrast_density,
-                    result.chi2
-                );
-                let out = model.intensity(result.volume_scale, result.contrast_density);
-                crate::fit::write_fit_csv(&args.output, &exp, &out, result.scale)?;
+                let model = pripps.debye_model(&args.input, 0.0, qmax, nq, &solvent)?;
+                fit(&|c1, c2| model.intensity(c1, c2))?;
             }
             // Fitting always uses the cached CPU DirectModel; the GPU path is
             // for trajectory averaging, not the (c1, c2) optimisation loop.
             IntensityScheme::Direct { pmax } | IntensityScheme::DirectGpu { pmax } => {
-                let box_sides = box_override.ok_or_else(|| {
-                    crate::Error::usage("direct fitting requires box side lengths")
-                })?;
+                let box_sides = box_override
+                    .ok_or_else(|| Error::usage("direct fitting requires box side lengths"))?;
                 let model = pripps.direct_model(&args.input, pmax, box_sides, &solvent)?;
-                let result = fit_parameters_with_method(
-                    fit_method,
-                    fit_c1_points,
-                    fit_c2_points,
-                    fit_c1_bounds,
-                    fit_c2_bounds,
-                    &exp,
-                    |c1, c2| model.intensity(c1, c2),
-                )?;
-                log::info!(
-                    "Fitted volume_scale={:.4}, contrast_density={:.4} (χ²/N = {:.4})",
-                    result.volume_scale,
-                    result.contrast_density,
-                    result.chi2
-                );
-                let out = model.intensity(result.volume_scale, result.contrast_density);
-                crate::fit::write_fit_csv(&args.output, &exp, &out, result.scale)?;
+                fit(&|c1, c2| model.intensity(c1, c2))?;
             }
             IntensityScheme::Multipole {
                 qmin: _,
@@ -385,25 +418,8 @@ pub fn do_main() -> Result<()> {
                 nq,
                 l_max,
             } => {
-                let model =
-                    pripps.multipole_model(&args.input, 0.0, exp.q_max(), nq, l_max, &solvent)?;
-                let result = fit_parameters_with_method(
-                    fit_method,
-                    fit_c1_points,
-                    fit_c2_points,
-                    fit_c1_bounds,
-                    fit_c2_bounds,
-                    &exp,
-                    |c1, c2| model.intensity(c1, c2),
-                )?;
-                log::info!(
-                    "Fitted volume_scale={:.4}, contrast_density={:.4} (χ²/N = {:.4})",
-                    result.volume_scale,
-                    result.contrast_density,
-                    result.chi2
-                );
-                let out = model.intensity(result.volume_scale, result.contrast_density);
-                crate::fit::write_fit_csv(&args.output, &exp, &out, result.scale)?;
+                let model = pripps.multipole_model(&args.input, 0.0, qmax, nq, l_max, &solvent)?;
+                fit(&|c1, c2| model.intensity(c1, c2))?;
             }
         };
     } else {
@@ -430,25 +446,54 @@ pub fn do_main() -> Result<()> {
     Ok(())
 }
 
-fn fit_parameters_with_method<F>(
-    method: FitMethod,
-    c1_points: usize,
-    c2_points: usize,
-    c1_bounds: (f64, f64),
-    c2_bounds: (f64, f64),
-    exp: &crate::fit::ExpData,
-    eval: F,
-) -> Result<crate::fit::FitResult>
-where
-    F: Fn(f64, f64) -> Intensity,
-{
-    match method {
-        FitMethod::NelderMead => {
-            crate::fit::fit_parameters_with_bounds(exp, eval, c1_bounds, c2_bounds)
+impl Args {
+    /// # Errors
+    /// [`Error::Usage`] if `--d2o`/`--exchange` are given for X-rays, or
+    /// `--d2o` is missing for neutrons; [`Error::Validation`] if a fraction
+    /// is outside [0, 1].
+    fn radiation(&self) -> Result<Radiation> {
+        match self.radiation {
+            RadiationArg::Xray => {
+                if self.d2o.is_some() || self.exchange.is_some() {
+                    return Err(Error::usage(
+                        "--d2o and --exchange need --radiation neutron",
+                    ));
+                }
+                Ok(Radiation::Xray)
+            }
+            RadiationArg::Neutron => Radiation::neutron(
+                self.d2o
+                    .ok_or_else(|| Error::usage("--radiation neutron needs --d2o"))?,
+                self.exchange,
+            ),
         }
-        FitMethod::Grid => crate::fit::fit_parameters_grid_with_bounds(
-            exp, eval, c1_points, c2_points, c1_bounds, c2_bounds,
-        ),
+    }
+
+    fn fit_options(&self) -> FitOptions {
+        FitOptions {
+            c1_bounds: fit_bounds_or_default(
+                self.fit_c1_bounds.as_deref(),
+                crate::fit::DEFAULT_C1_BOUNDS,
+            ),
+            c2_bounds: fit_bounds_or_default(
+                self.fit_c2_bounds.as_deref(),
+                crate::fit::DEFAULT_C2_BOUNDS,
+            ),
+            search: match self.fit_method {
+                FitMethod::NelderMead => Search::NelderMead,
+                FitMethod::Grid => Search::Grid {
+                    c1_points: self.fit_c1_points,
+                    c2_points: self.fit_c2_points,
+                },
+            },
+            background: self.background,
+            residual: match self.residual {
+                ResidualArg::Linear => Residual::Linear,
+                ResidualArg::Log => Residual::Log,
+                ResidualArg::Huber => Residual::Huber(self.huber_delta),
+            },
+            smear: self.smear,
+        }
     }
 }
 
@@ -456,11 +501,31 @@ fn fit_bounds_or_default(values: Option<&[f64]>, default: (f64, f64)) -> (f64, f
     values.map_or(default, |values| (values[0], values[1]))
 }
 
+/// Fit (c₁, c₂) with `eval`, log the result and write the fitted curve.
+fn fit_and_write(
+    exp: &ExpData,
+    eval: &dyn Fn(f64, f64) -> Intensity,
+    options: &FitOptions,
+    output: &Path,
+) -> Result<()> {
+    let result = crate::fit::fit_parameters_with(exp, eval, options)?;
+    log::info!(
+        "Fitted volume_scale={:.4}, contrast_density={:.4}, background={:.4e} (χ²/N = {:.4})",
+        result.volume_scale,
+        result.contrast_density,
+        result.background,
+        result.chi2
+    );
+    let out = eval(result.volume_scale, result.contrast_density);
+    crate::fit::write_fit_csv(output, exp, &out, options, &result)
+}
+
 /// Translate parsed CLI arguments into an [`IntensityScheme`], an
 /// optional explicit box override (used by `Direct`), and an optional
 /// [`SolventConfig`] when an excluded-volume or hydration model is selected.
 fn command_to_scheme(
     command: Commands,
+    radiation: &Radiation,
 ) -> Result<(IntensityScheme, Option<[f64; 3]>, Option<SolventConfig>)> {
     match command {
         Commands::Debye {
@@ -471,7 +536,7 @@ fn command_to_scheme(
         } => Ok((
             IntensityScheme::Debye { qmin, qmax, nq },
             None,
-            solvent.to_config()?,
+            solvent.to_config(radiation)?,
         )),
         Commands::Direct {
             pmax,
@@ -487,7 +552,7 @@ fn command_to_scheme(
                 IntensityScheme::Direct { pmax }
             },
             side_length.map(|s| [s; 3]),
-            solvent.to_config()?,
+            solvent.to_config(radiation)?,
         )),
         Commands::Multipole {
             qmin,
@@ -503,7 +568,7 @@ fn command_to_scheme(
                 l_max: lmax,
             },
             None,
-            solvent.to_config()?,
+            solvent.to_config(radiation)?,
         )),
     }
 }
@@ -548,4 +613,155 @@ fn write_csv(path: &Path, curve: &Intensity) -> Result<()> {
         writeln!(out)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> std::result::Result<Args, clap::Error> {
+        let base = ["pripps", "-a", "ff.yaml", "-i", "x.pdb"];
+        let mut argv: Vec<&str> = base.to_vec();
+        let (top, sub): (Vec<&str>, Vec<&str>) = {
+            let i = extra
+                .iter()
+                .position(|a| *a == "debye")
+                .unwrap_or(extra.len());
+            (extra[..i].to_vec(), extra[i..].to_vec())
+        };
+        argv.extend(top);
+        argv.extend(if sub.is_empty() { vec!["debye"] } else { sub });
+        Args::try_parse_from(argv)
+    }
+
+    fn solvent_of(args: Args, radiation: &Radiation) -> Result<Option<SolventConfig>> {
+        command_to_scheme(args.command, radiation).map(|(_, _, s)| s)
+    }
+
+    #[test]
+    fn default_radiation_is_xray() {
+        assert_eq!(parse(&[]).unwrap().radiation().unwrap(), Radiation::Xray);
+    }
+
+    // Invariant I2: --d2o/--exchange go through Fraction.
+    #[test]
+    fn neutron_builds_validated_fractions() {
+        let r = parse(&["--radiation", "neutron", "--d2o", "0.42"])
+            .unwrap()
+            .radiation()
+            .unwrap();
+        assert_eq!(
+            r,
+            Radiation::Neutron {
+                d2o: crate::Fraction::new(0.42).unwrap(),
+                exchange: crate::Fraction::new(crate::DEFAULT_EXCHANGE).unwrap(),
+            }
+        );
+        let bad = parse(&["--radiation", "neutron", "--d2o", "1.2"]).unwrap();
+        assert!(matches!(bad.radiation(), Err(Error::Validation(_))));
+    }
+
+    // Invariant I1: neutron parameters can't silently apply to an X-ray run.
+    #[test]
+    fn neutron_flags_require_neutron_and_d2o() {
+        for argv in [
+            &["--d2o", "1"][..],
+            &["--exchange", "0.8"],
+            &["--radiation", "neutron"],
+            &["--radiation", "neutron", "--exchange", "0.8"],
+        ] {
+            let r = parse(argv).unwrap().radiation();
+            assert!(matches!(r, Err(Error::Usage(_))), "{argv:?}: {r:?}");
+        }
+    }
+
+    // Invariant I1: neutrons take ρ from the SLD, never from the e/Å³ flag.
+    #[test]
+    fn bulk_density_flag_conflicts_with_neutron() {
+        let neutron = parse(&["--radiation", "neutron", "--d2o", "1"])
+            .unwrap()
+            .radiation()
+            .unwrap();
+        let argv = [
+            "debye",
+            "--excluded",
+            "fraser",
+            "--bulk-electron-density",
+            "0.3",
+        ];
+        assert!(matches!(
+            solvent_of(parse(&argv).unwrap(), &neutron),
+            Err(Error::Usage(_))
+        ));
+        let xray = solvent_of(parse(&argv).unwrap(), &Radiation::Xray).unwrap();
+        assert_eq!(xray.unwrap().bulk_electron_density, 0.3);
+        // Unset flag gives the X-ray default.
+        let unset = solvent_of(
+            parse(&["debye", "--excluded", "fraser"]).unwrap(),
+            &Radiation::Xray,
+        );
+        assert_eq!(
+            unset.unwrap().unwrap().bulk_electron_density,
+            SolventConfig::default().bulk_electron_density
+        );
+    }
+
+    // Invariant I6: no fit flags → FitOptions::default().
+    #[test]
+    fn default_fit_options_are_unchanged() {
+        assert_eq!(
+            parse(&["-f", "d.dat"]).unwrap().fit_options(),
+            FitOptions::default()
+        );
+    }
+
+    // c₂ scales the H2O amplitude, which already follows x_D, so neutron
+    // shell-excess bounds equal the X-ray ones.
+    #[test]
+    fn c2_default_bounds_ignore_radiation() {
+        let n = parse(&["--radiation", "neutron", "--d2o", "1", "-f", "d.dat"]).unwrap();
+        assert_eq!(n.fit_options().c2_bounds, crate::fit::DEFAULT_C2_BOUNDS);
+        let explicit = parse(&[
+            "--radiation",
+            "neutron",
+            "--d2o",
+            "1",
+            "-f",
+            "d.dat",
+            "--fit-c2-bounds",
+            "0",
+            "0.05",
+        ])
+        .unwrap();
+        assert_eq!(explicit.fit_options().c2_bounds, (0.0, 0.05));
+    }
+
+    #[test]
+    fn fit_flags_map_to_options() {
+        let o = parse(&[
+            "-f",
+            "d.dat",
+            "--background",
+            "--smear",
+            "--residual",
+            "huber",
+            "--huber-delta",
+            "2",
+        ])
+        .unwrap()
+        .fit_options();
+        assert!(o.background && o.smear);
+        assert_eq!(o.residual, Residual::Huber(2.0));
+        let log = parse(&["-f", "d.dat", "--residual", "log"])
+            .unwrap()
+            .fit_options();
+        assert_eq!(log.residual, Residual::Log);
+    }
+
+    #[test]
+    fn fit_flags_require_fit() {
+        for flag in [&["--background"][..], &["--smear"], &["--residual", "log"]] {
+            assert!(parse(flag).is_err(), "{flag:?}");
+        }
+    }
 }

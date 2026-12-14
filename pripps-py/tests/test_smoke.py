@@ -209,5 +209,48 @@ class TestPepsiFit(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(out.total)))
 
 
+class TestNeutron(unittest.TestCase):
+    NEUTRON = "../assets/poly_amino_acid_neutron.yaml"
+    XYZ = "../tests/lysozyme/4lzt.xyz"
+
+    def _model(self, d2o):
+        pr = pripps.Pripps(self.NEUTRON, radiation="neutron", d2o=d2o)
+        return pr.debye_model(self.XYZ, qmax=0.3, nq=30, excluded="per-kind")
+
+    def test_d2o_contrast_exceeds_match_point(self):
+        """I(0) at 100 % D2O ≫ near the ≈45 % match point."""
+        i0 = lambda x: self._model(x).intensity(1.0, 0.0).total[0]
+        self.assertGreater(i0(1.0), 1e3 * i0(0.453))
+
+    def test_radiation_mismatch_raises(self):
+        with self.assertRaises(ValueError):
+            pripps.Pripps("../assets/poly_amino_acid.yaml", radiation="neutron", d2o=1.0)
+        with self.assertRaises(ValueError):
+            pripps.Pripps(self.NEUTRON)
+
+    def test_bad_neutron_kwargs_raise(self):
+        for kw in (
+            {"radiation": "neutron"},
+            {"radiation": "neutron", "d2o": 1.2},
+            {"d2o": 1.0},
+            {"radiation": "gamma"},
+        ):
+            with self.assertRaises(ValueError, msg=kw):
+                pripps.Pripps(self.NEUTRON, **kw)
+
+    def test_fit_background_and_smearing(self):
+        model = self._model(1.0)
+        theory = model.intensity(1.0, 0.0)
+        # On the model's own q points, so no interpolation error enters.
+        q, i = theory.q[2:20], 2e-7 * theory.total[2:20] + 0.1
+        fit = model.fit(q, i, background=True, c2_bounds=(-0.01, 0.01))
+        self.assertAlmostEqual(fit.background, 0.1, places=3)
+        self.assertAlmostEqual(fit.volume_scale, 1.0, places=2)
+        smeared = model.fit(q, i, background=True, sigma_q=np.full(len(q), 1e-3))
+        self.assertTrue(np.isfinite(smeared.chi2))
+        with self.assertRaises(ValueError):
+            model.fit(q, i, residual="cubic")
+
+
 if __name__ == "__main__":
     unittest.main()

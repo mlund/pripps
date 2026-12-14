@@ -78,7 +78,7 @@ impl QGrid {
         })
     }
 
-    /// The 13 [100], [110] and [111] directions at p = 1..=`p_max`: few
+    /// The 13 `[100]`, `[110]` and `[111]` directions at p = 1..=`p_max`: few
     /// vectors per |q|, but valid for any box.
     pub fn miller(p_max: usize) -> Self {
         Self {
@@ -464,7 +464,11 @@ mod tests {
         let small = QGrid::lattice([l; 3], 0.5, 16).unwrap();
         let large = QGrid::lattice([l; 3], 0.5, 200).unwrap();
         // Debug CI runners take ~5 s; enumerating would take minutes.
-        assert!(start.elapsed().as_secs_f64() < 60.0, "{:?}", start.elapsed());
+        assert!(
+            start.elapsed().as_secs_f64() < 60.0,
+            "{:?}",
+            start.elapsed()
+        );
         assert_eq!(small.q(), large.q());
         assert!(small.q().windows(2).all(|w| w[0] < w[1]));
         let counts = small.vectors_per_bin();

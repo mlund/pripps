@@ -6,19 +6,21 @@
 //! SASA-based hydration shell via voronota-ltr.
 //!
 //! FoXS-style (<https://doi.org/10.1016/j.bpj.2013.07.020>): each
-//! protein atom `i` gets a dimensionless accessibility fraction
-//! `sᵢ ∈ [0, 1]` and scatters through a shared water form factor as
+//! protein atom `i` gets a weight `wᵢ`, the number of bulk waters in a
+//! [`SHELL_THICKNESS`] layer over its solvent-accessible area `Aᵢ`, and
+//! scatters through a shared water form factor as
 //!
 //! ```text
-//! f^wat_i(q) = sᵢ · f_water(q)
+//! wᵢ = Aᵢ · SHELL_THICKNESS / WATER_VOLUME
+//! f^wat_i(q) = wᵢ · f_water(q)
 //! ```
 //!
-//! There are no explicit water coordinates — the shell is an
-//! SASA-weighted skin colocated with the protein atoms. The fit
-//! knob `contrast_density` (FoXS `c₂`) scales the whole hydration
-//! contribution at the coefficient-level combine step, not here —
-//! so the generator depends only on atom positions, radii, and the
-//! probe and can run once per structure.
+//! There are no explicit water coordinates: the shell sits on the
+//! protein atoms. The fit knob `contrast_density` (FoXS `c₂`) is the
+//! shell's fractional excess density over bulk and scales the whole
+//! hydration contribution at the combine step, not here, so the
+//! generator depends only on atom positions, radii, and the probe and
+//! can run once per structure.
 
 use std::f64::consts::PI;
 
