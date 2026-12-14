@@ -17,6 +17,9 @@ const B_OXYGEN: f64 = 5.803;
 /// SingleBeadFormFactors generator, so that match points agree.
 const WATER_MOLECULAR_VOLUME: f64 = 29.9;
 
+/// Default exchanged fraction of labile H, φ: typical for a protein in D2O.
+pub const DEFAULT_EXCHANGE: f64 = 0.9;
+
 /// A number in `[0, 1]`, such as a D2O or exchange fraction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
 pub struct Fraction(f64);
@@ -56,6 +59,17 @@ pub enum Radiation {
 }
 
 impl Radiation {
+    /// Neutron radiation; `exchange` defaults to [`DEFAULT_EXCHANGE`].
+    ///
+    /// # Errors
+    /// [`Error::Validation`] if a fraction is outside `[0, 1]`.
+    pub fn neutron(d2o: f64, exchange: Option<f64>) -> Result<Self> {
+        Ok(Self::Neutron {
+            d2o: Fraction::new(d2o)?,
+            exchange: Fraction::new(exchange.unwrap_or(DEFAULT_EXCHANGE))?,
+        })
+    }
+
     /// The kind written in a form-factor file's `radiation:` header.
     pub(crate) const fn kind(&self) -> RadiationKind {
         match self {
@@ -64,33 +78,20 @@ impl Radiation {
         }
     }
 
-    /// Deuterated fraction of labile H, u = φ·x_D; 0 for X-rays.
-    pub(crate) fn labile_deuteration(&self) -> f64 {
-        match self {
-            Self::Xray => 0.0,
-            Self::Neutron { d2o, exchange } => d2o.get() * exchange.get(),
-        }
-    }
-
-    /// D2O fraction of the solvent, x_D; 0 for X-rays.
-    pub(crate) fn solvent_deuteration(&self) -> f64 {
-        match self {
-            Self::Xray => 0.0,
-            Self::Neutron { d2o, .. } => d2o.get(),
-        }
+    /// H2O/D2O scattering-length density (fm/Å³); `None` for X-rays.
+    pub(crate) fn neutron_sld(&self) -> Option<f64> {
+        let Self::Neutron { d2o, .. } = self else {
+            return None;
+        };
+        let x = d2o.get();
+        let b_hydrogen = (1.0 - x) * B_HYDROGEN + x * B_DEUTERIUM;
+        Some((B_OXYGEN + 2.0 * b_hydrogen) / WATER_MOLECULAR_VOLUME)
     }
 
     /// Solvent density in the table's units: `xray_density` (e/Å³) for
-    /// X-rays, the H2O/D2O scattering-length density (fm/Å³) for neutrons.
+    /// X-rays, [`Self::neutron_sld`] for neutrons.
     pub(crate) fn solvent_density(&self, xray_density: f64) -> f64 {
-        match self {
-            Self::Xray => xray_density,
-            Self::Neutron { d2o, .. } => {
-                let x = d2o.get();
-                let b_hydrogen = (1.0 - x) * B_HYDROGEN + x * B_DEUTERIUM;
-                (B_OXYGEN + 2.0 * b_hydrogen) / WATER_MOLECULAR_VOLUME
-            }
-        }
+        self.neutron_sld().unwrap_or(xray_density)
     }
 }
 
@@ -109,10 +110,7 @@ mod tests {
     use approx::assert_relative_eq;
 
     fn neutron(d2o: f64, exchange: f64) -> Radiation {
-        Radiation::Neutron {
-            d2o: Fraction::new(d2o).unwrap(),
-            exchange: Fraction::new(exchange).unwrap(),
-        }
+        Radiation::neutron(d2o, Some(exchange)).unwrap()
     }
 
     // Invariant I2: fractions are finite and in [0, 1].
@@ -130,7 +128,7 @@ mod tests {
     #[test]
     fn xray_passes_its_electron_density_through() {
         assert_eq!(Radiation::Xray.solvent_density(0.334), 0.334);
-        assert_eq!(Radiation::Xray.labile_deuteration(), 0.0);
+        assert_eq!(Radiation::Xray.neutron_sld(), None);
     }
 
     /// H2O −0.56 and D2O 6.40 × 10⁻⁶ Å⁻² (1 fm/Å³ = 10⁻⁵ Å⁻²), as tabulated
@@ -157,9 +155,12 @@ mod tests {
     }
 
     #[test]
-    fn labile_deuteration_is_exchange_times_d2o() {
-        let r = neutron(0.8, 0.9);
-        assert_relative_eq!(r.labile_deuteration(), 0.72);
-        assert_relative_eq!(r.solvent_deuteration(), 0.8);
+    fn neutron_defaults_exchange_and_validates_fractions() {
+        assert_eq!(
+            Radiation::neutron(0.8, None).unwrap(),
+            neutron(0.8, DEFAULT_EXCHANGE)
+        );
+        assert!(Radiation::neutron(1.2, None).is_err());
+        assert!(Radiation::neutron(0.5, Some(-0.1)).is_err());
     }
 }

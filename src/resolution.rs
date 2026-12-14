@@ -9,7 +9,7 @@
 //! Gaussian of standard deviation `σ_q` (Pedersen, Posselt & Mortensen
 //! 1990, <https://doi.org/10.1107/S0021889890003946>).
 
-use crate::fit::CubicSpline;
+use crate::fit::{CubicSpline, SplinePoint};
 use crate::{Intensity, Result};
 
 /// Smear `theory` onto `q` with a Gaussian resolution of standard
@@ -25,16 +25,37 @@ pub fn smear(theory: &Intensity, q: &[f64], sigma_q: &[f64]) -> Result<Vec<f64>>
     Kernel::new(q, sigma_q, &theory.q)?.apply(theory)
 }
 
+/// # Errors
+/// [`crate::Error::Validation`] unless `sigma_q` has `n` entries, each
+/// finite and ≥ 0.
+pub(crate) fn check_sigma_q(n: usize, sigma_q: &[f64]) -> Result<()> {
+    if sigma_q.len() != n {
+        return Err(crate::Error::validation(format!(
+            "q ({n}) and σ_q ({}) length mismatch",
+            sigma_q.len()
+        )));
+    }
+    if let Some(bad) = sigma_q.iter().find(|dq| !dq.is_finite() || **dq < 0.0) {
+        return Err(crate::Error::validation(format!(
+            "σ_q must be finite and ≥ 0 (got {bad})"
+        )));
+    }
+    Ok(())
+}
+
 /// Kernel half-width in units of σ_q.
 pub(crate) const HALF_WIDTH: f64 = 3.0;
 /// Equally spaced nodes over ±HALF_WIDTH (spacing 0.2σ_q).
 const NODES: usize = 31;
 
-/// Precomputed quadrature nodes, so refits only pay spline evaluations.
+/// Precomputed quadrature nodes, located on the theory grid, so refits
+/// only pay the spline solve and a weighted sum.
 #[derive(Debug, Clone)]
 pub(crate) struct Kernel {
-    /// Node q values, all points concatenated.
-    nodes: Vec<f64>,
+    /// The theory grid the nodes are located on.
+    theory_q: Vec<f64>,
+    /// Node positions on `theory_q`, all points concatenated.
+    nodes: Vec<SplinePoint>,
     /// Normalized weights matching `nodes`.
     weights: Vec<f64>,
     /// `nodes[offsets[i]..offsets[i + 1]]` belong to point `i`.
@@ -45,67 +66,64 @@ impl Kernel {
     /// # Errors
     /// See [`smear`].
     pub(crate) fn new(q: &[f64], sigma_q: &[f64], theory_q: &[f64]) -> Result<Self> {
-        if q.len() != sigma_q.len() {
-            return Err(crate::Error::validation(format!(
-                "q ({}) and σ_q ({}) length mismatch",
-                q.len(),
-                sigma_q.len()
-            )));
-        }
+        check_sigma_q(q.len(), sigma_q)?;
         let (Some(&lo), Some(&hi)) = (theory_q.first(), theory_q.last()) else {
             return Err(crate::Error::validation("theory q-grid is empty"));
         };
         // Grids are built as lo + i·Δ, so allow float slack at the ends.
         let slack = 1e-9 * hi.abs().max(1.0);
+        let mut node_q = Vec::with_capacity(q.len() * NODES);
         let mut kernel = Self {
+            theory_q: theory_q.to_vec(),
             nodes: Vec::with_capacity(q.len() * NODES),
             weights: Vec::with_capacity(q.len() * NODES),
             offsets: vec![0],
         };
         for (&qi, &si) in q.iter().zip(sigma_q) {
-            if !si.is_finite() || si < 0.0 {
-                return Err(crate::Error::validation(format!(
-                    "σ_q must be finite and ≥ 0 (got {si} at q = {qi})"
-                )));
-            }
-            let start = kernel.nodes.len();
+            let start = node_q.len();
             if si == 0.0 {
-                kernel.nodes.push(qi);
+                node_q.push(qi);
                 kernel.weights.push(1.0);
             } else {
                 for k in 0..NODES {
                     let t = HALF_WIDTH * (2.0 * k as f64 / (NODES - 1) as f64 - 1.0);
                     let qn = qi + si * t;
                     if qn >= 0.0 {
-                        kernel.nodes.push(qn);
+                        node_q.push(qn);
                         kernel.weights.push((-0.5 * t * t).exp());
                     }
                 }
             }
-            let node_range = &kernel.nodes[start..];
+            let node_range = &node_q[start..];
             let first = node_range.first().copied().unwrap_or(qi);
             let last = node_range.last().copied().unwrap_or(qi);
             if first < lo - slack || last > hi + slack {
                 return Err(crate::Error::validation(format!(
                     "theory q-range [{lo}, {hi}] does not cover q ± 3σ_q = [{first}, {last}] \
-                     at q = {qi}; extend the theory q-range"
+                     at q = {qi}; extend the theory q-range (for `direct`: a larger box lowers \
+                     q_min = 2π/L, a larger pmax raises q_max)"
                 )));
             }
             let norm: f64 = kernel.weights[start..].iter().sum();
             kernel.weights[start..].iter_mut().for_each(|w| *w /= norm);
-            kernel.offsets.push(kernel.nodes.len());
+            kernel.offsets.push(node_q.len());
         }
+        kernel.nodes = node_q
+            .into_iter()
+            .map(|qn| SplinePoint::new(theory_q, qn))
+            .collect();
         Ok(kernel)
     }
 
     /// Smeared theory at each point the kernel was built for.
     ///
     /// # Errors
-    /// The theory grid differs in length from its intensities.
+    /// `theory` is not on the grid the kernel was built for, or differs in
+    /// length from its intensities.
     pub(crate) fn apply(&self, theory: &Intensity) -> Result<Vec<f64>> {
-        if theory.q.len() != theory.total.len() {
+        if theory.q != self.theory_q || theory.q.len() != theory.total.len() {
             return Err(crate::Error::validation(
-                "theory q and intensity length mismatch",
+                "theory is not on the kernel's q grid",
             ));
         }
         let spline = CubicSpline::new(&theory.q, &theory.total);
@@ -117,7 +135,7 @@ impl Kernel {
                 nodes
                     .iter()
                     .zip(weights)
-                    .map(|(&qn, &wn)| wn * spline.eval(qn))
+                    .map(|(qn, &wn)| wn * spline.eval_at(qn))
                     .sum()
             })
             .collect())
@@ -148,8 +166,22 @@ mod tests {
         let out = smear(&th, &q, &[0.0; 4]).unwrap();
         let spline = CubicSpline::new(&th.q, &th.total);
         for (&qi, &yi) in q.iter().zip(&out) {
-            assert_eq!(yi, spline.eval(qi));
+            assert_eq!(yi, spline.eval(&th.q, qi));
         }
+    }
+
+    // Nodes are located on the build grid, so another grid must not be
+    // silently misread.
+    #[test]
+    fn kernel_rejects_theory_on_another_grid() {
+        let th = theory(grid(51, 1.0), |q| q);
+        let kernel = Kernel::new(&[0.5], &[0.01], &th.q).unwrap();
+        assert!(kernel.apply(&th).is_ok());
+        let other = theory(grid(52, 1.0), |q| q);
+        assert!(matches!(
+            kernel.apply(&other),
+            Err(crate::Error::Validation(_))
+        ));
     }
 
     // Invariant I7: weights are normalized, including near q = 0 where

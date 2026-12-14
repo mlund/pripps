@@ -78,7 +78,7 @@ impl QGrid {
         })
     }
 
-    /// The 13 [100], [110] and [111] directions at p = 1..=`p_max`: few
+    /// The 13 `[100]`, `[110]` and `[111]` directions at p = 1..=`p_max`: few
     /// vectors per |q|, but valid for any box.
     pub fn miller(p_max: usize) -> Self {
         Self {

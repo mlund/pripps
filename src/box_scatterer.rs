@@ -103,8 +103,7 @@ impl BoxScatterer {
 
     /// As [`new_cpu`](Self::new_cpu), for a form-factor file of `radiation`
     /// such as [`crate::NEUTRON_RESIDUE_FORM_FACTORS`]. Under neutrons each
-    /// bead scatters with its excluded solvent subtracted, at the solvent
-    /// density that the D2O fraction gives.
+    /// bead's excluded solvent is subtracted at the density the D2O fraction gives.
     ///
     /// # Errors
     /// As [`new_cpu`](Self::new_cpu); also [`Error::Usage`] if the file is
@@ -182,13 +181,10 @@ fn prepare(
             "a box needs at least one molecule with one bead",
         ));
     }
-    let formfactors = formfactors_from_yaml_str(formfactors_yaml, radiation)?;
     // Box scattering has no separate solvent term. X-ray box tables already
     // fold it in; neutron ones can't, since it depends on x_D.
-    let formfactors = match radiation {
-        Radiation::Xray => formfactors,
-        Radiation::Neutron { .. } => formfactors.with_excluded_solvent_subtracted()?,
-    };
+    let formfactors =
+        formfactors_from_yaml_str(formfactors_yaml, radiation)?.without_separate_solvent()?;
     let ids = box_ids(&formfactors, molecule_kinds, n_molecules)?;
     Ok((formfactors, ids))
 }
@@ -538,7 +534,7 @@ mod tests {
             let scatterer =
                 BoxScatterer::new_cpu_with(YAML, radiation, &["X"], 1, QGrid::miller(1)).unwrap();
             let result = evaluate(&scatterer, &[[0.0; 3]], 40.0);
-            let amplitude = 10.0 + 10.0 * x - 100.0 * radiation.solvent_density(f64::NAN);
+            let amplitude = 10.0 + 10.0 * x - 100.0 * radiation.neutron_sld().unwrap();
             for (total, self_term) in result.total.iter().zip(&result.self_term) {
                 approx::assert_relative_eq!(*total, amplitude * amplitude, max_relative = 1e-12);
                 approx::assert_relative_eq!(

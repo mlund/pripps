@@ -106,7 +106,19 @@ def chi2(params):
     return np.sum(((scale * theory - i_exp) / sigma) ** 2) / len(q_exp)
 result = minimize(chi2, x0=[1.0, 0.03],
                   bounds=[(0.95, 1.12), (-2.0, 4.0)], method="L-BFGS-B")
+
+# (d) flat background, robust residual and resolution smearing
+#     (the model's qmax must reach max(q + 3·sigma_q)):
+fit = model.fit(q_exp, i_exp, sigma, background=True,
+                residual="huber", huber_delta=1.345, sigma_q=sigma_q)
+print(fit.scale, fit.background)
 ```
+
+`residual` is `"linear"` (χ², default), `"log"` (χ² of ln I, which weights
+the high-q tail more evenly) or `"huber"`. The scale and background are
+always solved by weighted linear least squares; only the (c₁, c₂) objective
+changes. Smearing uses a Gaussian of standard deviation σ_q
+([Pedersen et al. 1990](https://doi.org/10.1107/S0021889890003946)).
 
 `debye_model` (exact, for small structures) and `direct_model` (explicit
 discrete-q) accept the same solvent arguments and expose the same
@@ -255,6 +267,44 @@ averaging assumes a fixed box (constant volume).
 | `thickness` | float (default 3.0) | Shell thickness (Å) for `hydration="grid"` |
 | `bulk_electron_density` | float (default 0.334) | Bulk solvent density in e/Å³ |
 
+### Neutron scattering (SANS)
+
+For SANS, load neutron form factors and give the D₂O fraction of the
+solvent:
+
+```python
+pr = pripps.Pripps("assets/poly_amino_acid_neutron.yaml",
+                   radiation="neutron", d2o=1.0, exchange=0.9)
+model = pr.debye_model("structure.xyz", qmax=0.5, excluded="per-kind")
+```
+
+```sh
+pripps -a assets/poly_amino_acid_neutron.yaml --radiation neutron --d2o 1.0 \
+    -i structure.xyz debye --excluded per-kind
+```
+
+- Amplitudes are coherent scattering lengths in fm
+  ([Sears 1992](https://doi.org/10.1080/10448639208218770)). A file
+  declares this with the header `radiation: neutron`; loading it as X-ray,
+  or an X-ray file as neutron, is an error.
+- `exchange` (φ, default 0.9) is the fraction of labile H (on N, O, S) that
+  exchanges with the solvent, so a fraction u = φ·x_D of it is deuterium.
+- The solvent density is the scattering-length density of the H₂O/D₂O
+  mix, from x_D. `bulk_electron_density` is ignored in Python and rejected
+  by the CLI.
+- The hydration shell scatters through the `H2O` entry, which follows x_D.
+  c₂ is a density excess, so the sign flip comes from that entry and c₂
+  keeps the X-ray default bounds `(0, 0.1)`.
+- A bead entry `!Exchange { h, m, d }` holds the form factor with its labile
+  H deuterated with probability u = 0, ½ and 1. pripps interpolates F²
+  quadratically in u through the three and signs F by the linear mix
+  (1−u)·F_h + u·F_d, which is Σb(u) at q = 0.
+  `!Exchange { by: Solvent, ... }` uses x_D instead of u (used for `H2O`).
+- Neutron `excluded_solvent` entries are per unit solvent density, and
+  pripps scales them by the solvent SLD. With no excluded-volume model
+  (vacuum, `--num-molecules`), each bead scatters F − ρ·V_excl, as in
+  `BoxScatterer`: unlike X-rays, a neutron run is never in vacuum.
+
 ### Excluded-volume models
 
 The excluded volume accounts for bulk solvent displaced by the
@@ -364,6 +414,7 @@ defined in another.
 | `assets/pepsi_atoms.yaml` | Atomic [Waasmaier-Kirfel](https://doi.org/10.1107/S0108767394013292) five-Gaussians + [PepsiSAXS](https://doi.org/10.1107/S2059798317005745) united-atom groups (CH/CH₂/NH/…), K = 4π | Atomic PDBs with PepsiSAXS-style solvent models |
 | `assets/stovgaard2010.yaml` | Per-residue form-factor centroids (one-body model, q ∈ [0, 0.75] Å⁻¹) from [Stovgaard et al. 2010](https://doi.org/10.1186/1471-2105-11-429) | Residue / Cα single-bead models |
 | `assets/poly_amino_acid.yaml` | Amino-acid bead polynomials with a separate `excluded_solvent` polynomial per bead | Cα / single-bead with `--excluded per-kind` |
+| `assets/poly_amino_acid_neutron.yaml` | Neutron (SANS) amino-acid and heme (HEM/HEP) beads: `!Exchange` form factors plus per-unit-density `excluded_solvent` | Cα / single-bead SANS with `--radiation neutron --excluded per-kind` |
 | `assets/poly_amino_acid_combined.yaml` | Amino-acid bead polynomials with the excluded solvent already folded into the form factor | Cα / single-bead with `--excluded disabled` |
 | `assets/poly_martini.yaml` | Martini-3 bead polynomials with a separate `excluded_solvent` polynomial per bead | Martini-3 CG with `--excluded per-kind` |
 | `assets/poly_martini_combined.yaml` | Martini-3 bead polynomials with the excluded solvent already folded into the form factor | Martini-3 CG with `--excluded disabled` |
@@ -483,6 +534,12 @@ pripps -a assets/foxs_formfactors.yaml -i structure.pdb \
 pripps -a assets/foxs_formfactors.yaml -i structure.pdb \
     -f experimental.dat -o fit.csv \
     direct --excluded foxs --hydration sasa
+
+# Fit a flat background with a robust residual, smearing the theory by
+# σ_q from a 4th data column
+pripps -a assets/foxs_formfactors.yaml -i structure.pdb \
+    -f experimental.dat --background --residual huber --smear -o fit.csv \
+    debye --excluded foxs --hydration sasa
 
 # Trajectory averaging — use `direct` so each frame's periodic box
 # is honoured (multipole ignores PBC).

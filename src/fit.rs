@@ -108,8 +108,8 @@ impl ExpData {
 
         let sigma_q: Option<Vec<f64>> = sigma_q
             .into_iter()
-            .map(|dq| dq.filter(|dq| dq.is_finite() && *dq >= 0.0))
-            .collect();
+            .collect::<Option<Vec<f64>>>()
+            .filter(|dq| crate::resolution::check_sigma_q(q.len(), dq).is_ok());
         if sigma_q.is_some() {
             log::info!("Read resolution σ_q from 4th column of {}", path.display());
         }
@@ -163,18 +163,7 @@ impl ExpData {
     /// # Errors
     /// Length differs from `q`, or any σ_q is negative or non-finite.
     pub fn with_resolution(mut self, sigma_q: Vec<f64>) -> Result<Self> {
-        if sigma_q.len() != self.q.len() {
-            return Err(crate::Error::validation(format!(
-                "q ({}) and σ_q ({}) length mismatch",
-                self.q.len(),
-                sigma_q.len()
-            )));
-        }
-        if let Some(bad) = sigma_q.iter().find(|dq| !dq.is_finite() || **dq < 0.0) {
-            return Err(crate::Error::validation(format!(
-                "σ_q must be finite and ≥ 0 (got {bad})"
-            )));
-        }
+        crate::resolution::check_sigma_q(self.q.len(), &sigma_q)?;
         self.sigma_q = Some(sigma_q);
         Ok(self)
     }
@@ -207,7 +196,6 @@ impl ExpData {
 /// Second-derivative recurrence follows Numerical Recipes §3.3.
 #[derive(Debug, Clone)]
 pub(crate) struct CubicSpline<'a> {
-    xs: &'a [f64],
     ys: &'a [f64],
     y2: Vec<f64>,
 }
@@ -217,7 +205,7 @@ impl<'a> CubicSpline<'a> {
         let n = xs.len();
         let mut y2 = vec![0.0; n];
         if n < 3 {
-            return Self { xs, ys, y2 };
+            return Self { ys, y2 };
         }
         let mut u = vec![0.0; n];
         for i in 1..n - 1 {
@@ -231,40 +219,72 @@ impl<'a> CubicSpline<'a> {
         for i in (0..n - 1).rev() {
             y2[i] = y2[i] * y2[i + 1] + u[i];
         }
-        Self { xs, ys, y2 }
+        Self { ys, y2 }
     }
 
-    pub(crate) fn eval(&self, x: f64) -> f64 {
-        if x <= self.xs[0] {
-            return self.ys[0];
+    /// Value at `x` on the grid `xs` the spline was built on.
+    #[cfg(test)]
+    pub(crate) fn eval(&self, xs: &[f64], x: f64) -> f64 {
+        self.eval_at(&SplinePoint::new(xs, x))
+    }
+
+    /// Value at a point located on this spline's grid.
+    pub(crate) fn eval_at(&self, point: &SplinePoint) -> f64 {
+        match *point {
+            SplinePoint::Clamped(i) => self.ys[i],
+            SplinePoint::Interior { i, a, b, h } => {
+                let (y0, y1) = (self.ys[i - 1], self.ys[i]);
+                let (d0, d1) = (self.y2[i - 1], self.y2[i]);
+                a * y0 + b * y1 + ((a * a * a - a) * d0 + (b * b * b - b) * d1) * h * h / 6.0
+            }
         }
-        if x >= *self.xs.last().unwrap() {
-            return *self.ys.last().unwrap();
+    }
+}
+
+/// Where `x` falls on a spline grid. Depends only on the grid, so fits that
+/// re-evaluate at fixed points locate them once.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SplinePoint {
+    /// Outside the grid: the nearest end value.
+    Clamped(usize),
+    /// Between `xs[i - 1]` and `xs[i]`, with the cubic-spline weights.
+    Interior { i: usize, a: f64, b: f64, h: f64 },
+}
+
+impl SplinePoint {
+    /// `xs` must be non-empty and ascending.
+    pub(crate) fn new(xs: &[f64], x: f64) -> Self {
+        let last = xs.len() - 1;
+        if x <= xs[0] {
+            return Self::Clamped(0);
         }
-        let i = self.xs.partition_point(|&v| v < x);
+        if x >= xs[last] {
+            return Self::Clamped(last);
+        }
+        let i = xs.partition_point(|&v| v < x);
         if i == 0 {
-            return self.ys[0];
+            return Self::Clamped(0);
         }
-        let (x0, x1) = (self.xs[i - 1], self.xs[i]);
-        let (y0, y1) = (self.ys[i - 1], self.ys[i]);
-        let (d0, d1) = (self.y2[i - 1], self.y2[i]);
+        let (x0, x1) = (xs[i - 1], xs[i]);
         let h = x1 - x0;
-        let a = (x1 - x) / h;
-        let b = (x - x0) / h;
-        a * y0 + b * y1 + ((a * a * a - a) * d0 + (b * b * b - b) * d1) * h * h / 6.0
+        Self::Interior {
+            i,
+            a: (x1 - x) / h,
+            b: (x - x0) / h,
+            h,
+        }
     }
 }
 
 /// Compute χ²/N between a theoretical curve and experimental data,
 /// with the optimal linear scale factor determined analytically.
 ///
-/// Pre-[`FitOptions`] formula, kept as the oracle that default fits
-/// still reproduce.
+/// Reference χ² fit. Default [`FitOptions`] must reproduce it.
 #[cfg(test)]
 pub(crate) fn chi2_per_point(theory: &Intensity, exp: &ExpData) -> f64 {
     let n = exp.q.len() as f64;
     let spline = CubicSpline::new(&theory.q, &theory.total);
-    let interpolated: Vec<f64> = exp.q.iter().map(|&qi| spline.eval(qi)).collect();
+    let interpolated: Vec<f64> = exp.q.iter().map(|&qi| spline.eval(&theory.q, qi)).collect();
 
     let (num, den) = interpolated
         .iter()
@@ -377,9 +397,18 @@ struct Score {
 }
 
 /// Validated pairing of data and options; maps a theory curve to a score.
+/// How theory reaches the measured q; located once per fit.
+enum Sampling {
+    Interpolate {
+        theory_q: Vec<f64>,
+        points: Vec<SplinePoint>,
+    },
+    Smear(Kernel),
+}
+
 struct Objective<'a> {
     exp: &'a ExpData,
-    kernel: Option<Kernel>,
+    sampling: Sampling,
     background: bool,
     residual: Residual,
 }
@@ -401,17 +430,26 @@ impl<'a> Objective<'a> {
                 "log residuals need every measured intensity > 0",
             ));
         }
-        let kernel = if options.smear {
+        let sampling = if options.smear {
             let sigma_q = exp.resolution().ok_or_else(|| {
                 crate::Error::usage("smearing needs a resolution σ_q (4th data column)")
             })?;
-            Some(Kernel::new(&exp.q, sigma_q, theory_q)?)
+            Sampling::Smear(Kernel::new(&exp.q, sigma_q, theory_q)?)
+        } else if theory_q.is_empty() {
+            return Err(crate::Error::validation("theory q-grid is empty"));
         } else {
-            None
+            Sampling::Interpolate {
+                theory_q: theory_q.to_vec(),
+                points: exp
+                    .q
+                    .iter()
+                    .map(|&q| SplinePoint::new(theory_q, q))
+                    .collect(),
+            }
         };
         Ok(Self {
             exp,
-            kernel,
+            sampling,
             background: options.background,
             residual: options.residual,
         })
@@ -419,11 +457,16 @@ impl<'a> Objective<'a> {
 
     /// Theory at the measured q (smeared if requested), before s and b.
     fn model(&self, theory: &Intensity) -> Result<Vec<f64>> {
-        match &self.kernel {
-            Some(kernel) => kernel.apply(theory),
-            None => {
+        match &self.sampling {
+            Sampling::Smear(kernel) => kernel.apply(theory),
+            Sampling::Interpolate { theory_q, points } => {
+                if theory.q != *theory_q || theory.q.len() != theory.total.len() {
+                    return Err(crate::Error::validation(
+                        "theory is not on the objective's q grid",
+                    ));
+                }
                 let spline = CubicSpline::new(&theory.q, &theory.total);
-                Ok(self.exp.q.iter().map(|&q| spline.eval(q)).collect())
+                Ok(points.iter().map(|p| spline.eval_at(p)).collect())
             }
         }
     }
@@ -498,7 +541,7 @@ impl<'a> Objective<'a> {
             }
             ((w * wxy - wx * wy) / det, (wxx * wy - wx * wxy) / det)
         } else {
-            // Same accumulation order as the pre-options fit, so default
+            // Keeps the accumulation order of the reference fit, so default
             // fits stay bit-identical.
             let (num, den) = points.fold((0.0, 0.0), |(num, den), ((&m, &y), &sigma)| {
                 let s2 = sigma * sigma;
@@ -527,12 +570,6 @@ pub const DEFAULT_C1_BOUNDS: (f64, f64) = (0.5, 2.0);
 /// `c₂ ≤ 0.1` is roughly 10% fractional excess density, corresponding
 /// to pepsi's `d_rho = 0.0334 e/Å³ ÷ ρ_water`.
 pub const DEFAULT_C2_BOUNDS: (f64, f64) = (0.0, 0.1);
-
-/// Default bounds for `c₂` under neutron radiation.
-///
-/// The shell may be less or more deuterated than bulk, so its contrast
-/// can take either sign.
-pub const DEFAULT_C2_BOUNDS_NEUTRON: (f64, f64) = (-0.1, 0.1);
 
 /// Box-constrained Nelder-Mead: every trial vertex is clamped into
 /// the caller-supplied bounds before the cost evaluation.
@@ -906,10 +943,10 @@ mod tests {
         let xs = vec![0.0, 1.0, 2.0];
         let ys = vec![10.0, 20.0, 30.0];
         let spline = CubicSpline::new(&xs, &ys);
-        assert_eq!(spline.eval(-1.0), 10.0);
-        assert_eq!(spline.eval(3.0), 30.0);
-        assert_eq!(spline.eval(0.5), 15.0);
-        assert_eq!(spline.eval(1.5), 25.0);
+        assert_eq!(spline.eval(&xs, -1.0), 10.0);
+        assert_eq!(spline.eval(&xs, 3.0), 30.0);
+        assert_eq!(spline.eval(&xs, 0.5), 15.0);
+        assert_eq!(spline.eval(&xs, 1.5), 25.0);
     }
 
     #[test]
@@ -1062,13 +1099,13 @@ mod tests {
         let q: Vec<f64> = (1..60).map(|i| 0.005 * i as f64).collect();
         let y = q
             .iter()
-            .map(|&q| scale * spline.eval(q) + background)
+            .map(|&q| scale * spline.eval(&th.q, q) + background)
             .collect();
         let sigma = q.iter().map(|&q| 0.01 + 0.05 * q).collect();
         ExpData::from_arrays(q, y, sigma).unwrap()
     }
 
-    // Invariant I6 (fit side): default options reproduce the pre-options χ².
+    // Invariant I6 (fit side): default options reproduce the reference χ².
     #[test]
     fn default_objective_matches_legacy_chi2_bitwise() {
         let exp = ExpData::from_file(std::path::Path::new("tests/lysozyme/lyzexp.dat")).unwrap();

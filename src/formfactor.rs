@@ -136,15 +136,18 @@ impl FormFactorMap {
         }
     }
 
-    /// Each form factor minus its excluded solvent, which is then dropped:
-    /// for calculators without a separate solvent term. `Constant` pairs stay
-    /// constant; others become a `Table` over their common q range.
+    /// The table for calculators with no separate solvent term. Neutron
+    /// excluded solvent depends on x_D, so each neutron form factor becomes
+    /// F − ρV and its excluded solvent is dropped (`Constant` pairs stay
+    /// constant; others become a `Table` over their common q range). X-ray
+    /// tables are returned as is: their vacuum convention keeps F.
     ///
     /// # Errors
     /// [`Error::Validation`] if the two q ranges don't overlap.
-    pub(crate) fn with_excluded_solvent_subtracted(self) -> Result<Self> {
-        const TABLE_LEN: usize = 256;
-        const MAX_Q: f64 = 2.0; // Å⁻¹, for form factors valid to q = ∞
+    pub(crate) fn without_separate_solvent(self) -> Result<Self> {
+        if self.radiation == Radiation::Xray {
+            return Ok(self);
+        }
         let entries = self
             .entries
             .into_iter()
@@ -158,19 +161,10 @@ impl FormFactorMap {
                     }
                     (f, e) => {
                         let lo = f.qrange().0.max(e.qrange().0);
-                        let hi = f.qrange().1.min(e.qrange().1).min(MAX_Q);
-                        if lo >= hi {
-                            return Err(Error::validation(format!(
-                                "'{}': form factor and excluded solvent share no q range",
-                                entry.kind.name()
-                            )));
-                        }
-                        FormFactor::Table(
-                            crate::q_sampler::linear_q_values(lo, hi, TABLE_LEN)
-                                .into_iter()
-                                .map(|q| Ok((q, f.eval(q)? - e.eval(q)?)))
-                                .collect::<Result<_>>()?,
-                        )
+                        let hi = f.qrange().1.min(e.qrange().1);
+                        FormFactor::Table(tabulate(entry.kind.name(), (lo, hi), |q| {
+                            Ok(f.eval(q)? - e.eval(q)?)
+                        })?)
                     }
                 };
                 Ok(FormFactorEntry {
@@ -563,7 +557,7 @@ impl<'de> Deserialize<'de> for Specs {
 }
 
 /// Resolve the symbolic specs in `specs` for `radiation` and flatten them
-/// into a runtime [`FormFactorMap`]. The inverse second half of [`parse_specs`].
+/// into a runtime [`FormFactorMap`]. Second half of [`parse_specs`].
 ///
 /// # Errors
 /// [`Error::Usage`] if the file's radiation differs from `radiation`.
@@ -581,10 +575,7 @@ fn finalize_specs(specs: Specs, radiation: &Radiation) -> Result<FormFactorMap> 
 
     // Neutron files give the excluded solvent per unit density, since the
     // density depends on x_D; X-ray files give it absolute.
-    let excluded_scale = match radiation {
-        Radiation::Xray => 1.0,
-        Radiation::Neutron { .. } => radiation.solvent_density(f64::NAN),
-    };
+    let excluded_scale = radiation.neutron_sld();
 
     // Spec → runtime: the three resolvers above guarantee every remaining
     // variant is one of the four concrete ones, so `try_from` only errors if
@@ -598,9 +589,9 @@ fn finalize_specs(specs: Specs, radiation: &Radiation) -> Result<FormFactorMap> 
                 .excluded_solvent
                 .map(FormFactor::try_from)
                 .transpose()?
-                .map(|ff| match radiation {
-                    Radiation::Xray => ff,
-                    Radiation::Neutron { .. } => ff.scaled(excluded_scale),
+                .map(|ff| match excluded_scale {
+                    Some(k) => ff.scaled(k),
+                    None => ff,
                 });
             Ok((kind, ff, excluded_solvent))
         })
@@ -756,15 +747,44 @@ fn resolve_symbolic_specs(
 
 /// Bead amplitude at deuteration `u` from the amplitudes `f_h`, `f_m`, `f_d`
 /// at u = 0, ½, 1. F² of a bead is close to quadratic in u while F is not, so
-/// F² is Lagrange-interpolated through the three points and signed by the
-/// total scattering length `total`. Mirrors `neutron.exchange_amplitude` in
-/// SingleBeadFormFactors.
-fn exchange_amplitude(f_h: f64, f_m: f64, f_d: f64, u: f64, total: f64) -> f64 {
+/// F² is Lagrange-interpolated through the three points. The sign is that of
+/// the linear mix (1−u)·f_h + u·f_d: Σb(u) at q = 0, and continuous in u where
+/// the mix crosses zero, since F² ≈ 0 there. Mirrors
+/// `neutron.exchange_amplitude` in SingleBeadFormFactors.
+fn exchange_amplitude(f_h: f64, f_m: f64, f_d: f64, u: f64) -> f64 {
     let l_h = 2.0 * (u - 0.5) * (u - 1.0);
     let l_m = -4.0 * u * (u - 1.0);
     let l_d = 2.0 * u * (u - 0.5);
     let squared = l_h * f_h * f_h + l_m * f_m * f_m + l_d * f_d * f_d;
-    total.signum() * squared.max(0.0).sqrt()
+    ((1.0 - u) * f_h + u * f_d).signum() * squared.max(0.0).sqrt()
+}
+
+/// Grid for form factors combined at load. Dense enough that linear
+/// interpolation of a residue bead is ~1e-5 relative, far below the F²
+/// exchange model's own error.
+const RESOLVED_TABLE_LEN: usize = 256;
+/// Å⁻¹. Tables stop here, although form factors are defined to q = ∞.
+const RESOLVED_MAX_Q: f64 = 2.0;
+
+/// `f` sampled on [`RESOLVED_TABLE_LEN`] points over `lo..=min(hi, RESOLVED_MAX_Q)`.
+///
+/// # Errors
+/// [`Error::Validation`] naming `name` if that range is empty; errors of `f`.
+fn tabulate(
+    name: &str,
+    (lo, hi): (f64, f64),
+    f: impl Fn(f64) -> Result<f64>,
+) -> Result<Vec<(f64, f64)>> {
+    let hi = hi.min(RESOLVED_MAX_Q);
+    if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+        return Err(Error::validation(format!(
+            "'{name}': empty q range [{lo}, {hi}] (capped at {RESOLVED_MAX_Q} Å⁻¹)"
+        )));
+    }
+    crate::q_sampler::linear_q_values(lo, hi, RESOLVED_TABLE_LEN)
+        .into_iter()
+        .map(|q| f(q).map(|v| (q, v)))
+        .collect()
 }
 
 /// Replace every `Exchange` spec with its amplitude at the deuteration that
@@ -775,11 +795,6 @@ fn convert_exchange(
     role: SpecRole,
     radiation: &Radiation,
 ) -> Result<()> {
-    // Dense enough that linear interpolation of a residue bead is ~1e-5
-    // relative, far below the F² model's own error.
-    const TABLE_LEN: usize = 256;
-    const MAX_Q: f64 = 2.0; // Å⁻¹, for endpoints valid to q = ∞
-
     for (name, spec) in specs.iter_mut() {
         let Some(slot) = spec.spec_mut(role) else {
             continue;
@@ -787,11 +802,11 @@ fn convert_exchange(
         let FormFactorSpec::Exchange { h, m, d, by } = slot else {
             continue;
         };
-        if matches!(radiation, Radiation::Xray) {
+        let Radiation::Neutron { d2o, exchange } = radiation else {
             return Err(Error::usage(format!(
                 "'{name}' has an !Exchange form factor, which needs neutron radiation"
             )));
-        }
+        };
         let endpoints = [h.as_ref(), m.as_ref(), d.as_ref()];
         let concrete = |s: &FormFactorSpec| {
             use FormFactorSpec::*;
@@ -809,30 +824,16 @@ fn convert_exchange(
             )));
         }
         let u = match by {
-            ExchangeBy::Labile => radiation.labile_deuteration(),
-            ExchangeBy::Solvent => radiation.solvent_deuteration(),
+            ExchangeBy::Labile => d2o.get() * exchange.get(),
+            ExchangeBy::Solvent => d2o.get(),
         };
-        // Σb(u) is linear in u: the deuterium count grows linearly.
-        let total = (1.0 - u) * h.eval(qrange.0)? + u * d.eval(qrange.0)?;
         let amplitude = |q: f64| -> Result<f64> {
-            Ok(exchange_amplitude(
-                h.eval(q)?,
-                m.eval(q)?,
-                d.eval(q)?,
-                u,
-                total,
-            ))
+            Ok(exchange_amplitude(h.eval(q)?, m.eval(q)?, d.eval(q)?, u))
         };
         *slot = if matches!(h.as_ref(), FormFactorSpec::Constant(_)) {
             FormFactorSpec::Constant(amplitude(0.0)?)
         } else {
-            let (lo, hi) = (qrange.0, qrange.1.min(MAX_Q));
-            FormFactorSpec::Table(
-                crate::q_sampler::linear_q_values(lo, hi, TABLE_LEN)
-                    .into_iter()
-                    .map(|q| amplitude(q).map(|f| (q, f)))
-                    .try_collect()?,
-            )
+            FormFactorSpec::Table(tabulate(name, qrange, amplitude)?)
         };
     }
     Ok(())
@@ -1301,7 +1302,7 @@ W:
             let id = ff.kinds().position(|k| k.name() == "B").unwrap();
             assert_relative_eq!(
                 ff.excluded_solvent(id).unwrap().eval(0.0).unwrap(),
-                100.0 * radiation.solvent_density(f64::NAN),
+                100.0 * radiation.neutron_sld().unwrap(),
                 max_relative = 1e-12
             );
         }
@@ -1341,6 +1342,49 @@ W:
         assert_relative_eq!(gained, 6.671 + 3.739, max_relative = 1e-3);
     }
 
+    // Tabulation caps q at 2 Å⁻¹, so endpoints starting beyond it are an
+    // error, not an inverted table.
+    #[test]
+    fn exchange_beyond_table_cap_is_an_error() {
+        const YAML: &str = r"
+radiation: neutron
+B:
+  formfactor: !Exchange
+    h: !Polynomial { qrange: [2.5, 3.0], coeff: [1.0] }
+    m: !Polynomial { qrange: [2.5, 3.0], coeff: [2.0] }
+    d: !Polynomial { qrange: [2.5, 3.0], coeff: [3.0] }
+";
+        assert!(matches!(
+            formfactors_from_yaml_str(YAML, &neutron(0.5, 1.0)),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    // Invariant I3: Σb(u) crosses zero at u = ½ while F(0.5) does at u = 5/6;
+    // F stays continuous in u at both.
+    #[test]
+    fn exchange_amplitude_is_continuous_across_sign_changes() {
+        const YAML: &str = r"
+radiation: neutron
+B:
+  formfactor: !Exchange
+    h: !Polynomial { qrange: [0.0, 1.0], coeff: [-2.0, -1.0] }
+    m: !Polynomial { qrange: [0.0, 1.0], coeff: [0.0, -2.0] }
+    d: !Polynomial { qrange: [0.0, 1.0], coeff: [2.0, -3.0] }
+";
+        let at = |x: f64| {
+            let ff = formfactors_from_yaml_str(YAML, &neutron(x, 1.0)).unwrap();
+            eval(&ff, "B", 0.5)
+        };
+        for x in [0.5, 5.0 / 6.0] {
+            let (below, above) = (at(x - 1e-6), at(x + 1e-6));
+            assert!(
+                (below - above).abs() < 1e-2,
+                "F jumps {below} → {above} at {x}"
+            );
+        }
+    }
+
     proptest::proptest! {
         // Invariant I3: the resolved bead is the F² model at u = φ·x_D, and
         // F(0) = Σb(u).
@@ -1353,9 +1397,7 @@ W:
             let ff = formfactors_from_yaml_str(BEAD, &neutron(x, phi)).unwrap();
             let u = x * phi;
             let total = 10.0 + 12.0 * u;
-            let expected = exchange_amplitude(
-                10.0 - 4.0 * q, 16.0 - 5.0 * q, 22.0 - 7.0 * q, u, total,
-            );
+            let expected = exchange_amplitude(10.0 - 4.0 * q, 16.0 - 5.0 * q, 22.0 - 7.0 * q, u);
             approx::assert_relative_eq!(eval(&ff, "B", q), expected, max_relative = 1e-4);
             approx::assert_relative_eq!(eval(&ff, "B", 0.0), total, max_relative = 1e-12);
         }
