@@ -570,6 +570,7 @@ fn finalize_specs(specs: Specs, radiation: &Radiation) -> Result<FormFactorMap> 
         )));
     }
     let mut specs = specs.atoms;
+    inherit_aliased_solvent(&mut specs);
     resolve_symbolic_specs(&mut specs, SpecRole::FormFactor, radiation)?;
     resolve_symbolic_specs(&mut specs, SpecRole::ExcludedSolvent, radiation)?;
 
@@ -734,6 +735,36 @@ pub fn formfactor_product_by_id(formfactors: &FormFactorMap, q: f64) -> Result<D
     Ok(&f * f.transpose())
 }
 
+/// An entry whose form factor is `!Alias T` and that has no excluded solvent
+/// of its own takes a copy of the first excluded solvent along T's alias chain.
+fn inherit_aliased_solvent(specs: &mut BTreeMap<String, AtomSpec>) {
+    let inherited: Vec<(String, FormFactorSpec)> = specs
+        .iter()
+        .filter(|(_, spec)| spec.excluded_solvent.is_none())
+        .filter_map(|(name, _)| Some((name.clone(), aliased_solvent(specs, name)?)))
+        .collect();
+    for (name, solvent) in inherited {
+        if let Some(spec) = specs.get_mut(&name) {
+            spec.excluded_solvent = Some(solvent);
+        }
+    }
+}
+
+/// The first excluded solvent met following form-factor aliases from `name`.
+fn aliased_solvent(specs: &BTreeMap<String, AtomSpec>, name: &str) -> Option<FormFactorSpec> {
+    let mut spec = specs.get(name)?;
+    for _ in 0..=specs.len() {
+        if let Some(solvent) = &spec.excluded_solvent {
+            return Some(solvent.clone());
+        }
+        let FormFactorSpec::Alias(target) = &spec.formfactor else {
+            return None;
+        };
+        spec = specs.get(target)?;
+    }
+    None
+}
+
 fn resolve_symbolic_specs(
     specs: &mut BTreeMap<String, AtomSpec>,
     role: SpecRole,
@@ -892,27 +923,35 @@ fn convert_linear(specs: &mut BTreeMap<String, AtomSpec>, role: SpecRole) -> Res
 }
 
 fn convert_alias(specs: &mut BTreeMap<String, AtomSpec>, role: SpecRole) -> Result<()> {
-    let no_alias: BTreeMap<String, FormFactorSpec> = specs
+    let resolved = specs
         .iter()
-        .filter_map(|(name, spec)| {
-            let spec = spec.spec(role)?;
-            (!matches!(spec, FormFactorSpec::Alias(_))).then(|| (name.clone(), spec.clone()))
-        })
-        .collect();
-
-    for spec in specs.values_mut() {
-        let Some(FormFactorSpec::Alias(name)) = spec.spec(role) else {
-            continue;
-        };
-        let name = name.clone();
-        *spec
-            .spec_mut(role)
-            .ok_or_else(|| Error::internal("missing alias form factor slot"))? = no_alias
-            .get(&name)
-            .ok_or_else(|| Error::UndefinedFormFactor(name.to_string()))?
-            .clone();
+        .filter(|(_, spec)| matches!(spec.spec(role), Some(FormFactorSpec::Alias(_))))
+        .map(|(name, _)| Ok((name.clone(), resolve_alias(specs, name, role)?)))
+        .collect::<Result<Vec<_>>>()?;
+    for (name, resolved) in resolved {
+        *specs
+            .get_mut(&name)
+            .and_then(|spec| spec.spec_mut(role))
+            .ok_or_else(|| Error::internal("missing alias form factor slot"))? = resolved;
     }
     Ok(())
+}
+
+/// The first non-alias spec reached by following aliases from `name` in `role`.
+fn resolve_alias(
+    specs: &BTreeMap<String, AtomSpec>,
+    name: &str,
+    role: SpecRole,
+) -> Result<FormFactorSpec> {
+    let mut current = name;
+    for _ in 0..=specs.len() {
+        match specs.get(current).and_then(|spec| spec.spec(role)) {
+            Some(FormFactorSpec::Alias(next)) => current = next,
+            Some(spec) => return Ok(spec.clone()),
+            None => return Err(Error::UndefinedFormFactor(current.to_string())),
+        }
+    }
+    Err(Error::validation(format!("alias cycle through '{name}'")))
 }
 
 fn convert_united(specs: &mut BTreeMap<String, AtomSpec>, role: SpecRole) -> Result<()> {
@@ -1401,5 +1440,42 @@ B:
             approx::assert_relative_eq!(eval(&ff, "B", q), expected, max_relative = 1e-4);
             approx::assert_relative_eq!(eval(&ff, "B", 0.0), total, max_relative = 1e-12);
         }
+    }
+
+    fn solvent_at(ff: &FormFactorMap, name: &str) -> Option<f64> {
+        let id = ff.kinds().position(|k| k.name() == name).unwrap();
+        ff.excluded_solvent(id).map(|e| e.eval(0.0).unwrap())
+    }
+
+    // An alias of an alias scatters as the final target, in both roles.
+    #[test]
+    fn alias_chain_scatters_as_final_target() {
+        let yaml = "CYS: { formfactor: !Constant 10.0, excluded_solvent: !Constant 3.0 }\n\
+                    CYY: { formfactor: !Alias CYS }\n\
+                    CYX: { formfactor: !Alias CYY }\n";
+        let ff = formfactors_from_yaml_str(yaml, &Radiation::Xray).unwrap();
+        assert_relative_eq!(eval(&ff, "CYX", 0.0), 10.0);
+        assert_eq!(solvent_at(&ff, "CYX"), Some(3.0));
+    }
+
+    // A solvent alias may point at an entry whose solvent is inherited.
+    #[test]
+    fn solvent_alias_to_an_aliasing_entry() {
+        let yaml = "H2O: { formfactor: !Constant 1.0, excluded_solvent: !Constant 100.0 }\n\
+                    CYS: { formfactor: !Constant 10.0, excluded_solvent: !Alias H2O }\n\
+                    CYX: { formfactor: !Alias CYS }\n\
+                    X: { formfactor: !Constant 1.0, excluded_solvent: !Alias CYX }\n";
+        let ff = formfactors_from_yaml_str(yaml, &Radiation::Xray).unwrap();
+        assert_eq!(solvent_at(&ff, "X"), Some(100.0));
+    }
+
+    // An alias cycle is an error, not a hang.
+    #[test]
+    fn alias_cycle_is_an_error() {
+        let yaml = "A: { formfactor: !Alias B }\nB: { formfactor: !Alias A }\n";
+        let error = formfactors_from_yaml_str(yaml, &Radiation::Xray)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("cycle"), "{error}");
     }
 }
